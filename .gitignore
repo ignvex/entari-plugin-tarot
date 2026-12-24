@@ -1,0 +1,23 @@
+# Python environments and build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local settings and credentials
+.codewhale/
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
+*.pem
+*.key

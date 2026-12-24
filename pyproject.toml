@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "entari-plugin-tarot"
+version = "0.1.0"
+description = "Tarot card drawing and spread divination plugin for Arclet Entari."
+authors = [
+    {"name" = "ignvex", "email" = "ignvex@hotmail.com"},
+]
+keywords = ["entari", "entari-plugin", "satori", "tarot"]
+dependencies = ["arclet-entari[yaml,cron,reload,dotenv] >= 0.18.4"]
+requires-python = ">=3.14"
+readme = "README.md"
+license = {text = "MIT"}
+
+[dependency-groups]
+dev = [
+    "arclet-entari[yaml,cron,reload,dotenv] >= 0.18.4",
+    "pytest >= 9.0.0",
+    "pytest-asyncio >= 1.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/entari_plugin_tarot"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 80
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "FURB167",
+    "I001",
+    "UP007",
+    "UP035",
+    "W",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
