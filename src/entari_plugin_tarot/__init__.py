@@ -1,11 +1,8 @@
-# cspell:words alconna arparma Arcana entari letoderea satori Tarots
+# cspell:words alconna Arcana entari letoderea localdata satori Tarots webp
 """Entari tarot divination plugin powered by filter syntactic sugar."""
-
-from __future__ import annotations
 
 import asyncio
 import re
-from datetime import date
 from typing import Literal
 
 from arclet.alconna import (
@@ -25,9 +22,9 @@ from arclet.entari import (
     MessageCreatedEvent,
     Session,
     User,
+    collect_disposes,
     command,
     deref,
-    keeping,
     listen,
     metadata,
     plugin_config,
@@ -41,13 +38,17 @@ from arclet.entari.filter.parse import FilterPropagator, parse_filter
 from arclet.entari.plugin import PluginRole
 from arclet.letoderea import Propagator
 
+from entari_plugin_tarot.daily import (
+    DEFAULT_TIMEZONE,
+    get_or_draw_daily,
+    reset_daily_record,
+)
 from entari_plugin_tarot.deck import (
     SPREADS,
     PickValidationError,
     SpreadNotFoundError,
     SpreadSpec,
     TarotDeck,
-    draw_daily,
     draw_single,
     draw_spread,
     find_card,
@@ -56,6 +57,8 @@ from entari_plugin_tarot.deck import (
     parse_pick_numbers,
 )
 from entari_plugin_tarot.render import (
+    ImageFormat,
+    clear_image_cache,
     render_card_info,
     render_daily_draw,
     render_single_draw,
@@ -84,6 +87,18 @@ class TarotConfig(BasicConfModel):
         default=True,
         description="是否在占卜与图鉴消息中附带塔罗牌卡面图片",
     )
+    image_format: ImageFormat = model_field(
+        default="webp",
+        description="输出格式：webp 内存实时转码，original 保持原格式",
+    )
+    webp_quality: int = model_field(
+        default=90,
+        description="WebP 实时编码质量（1~100），image_format=webp 时生效",
+    )
+    timezone: str = model_field(
+        default=DEFAULT_TIMEZONE,
+        description="每日塔罗跨天刷新的 IANA 时区名称，默认 Asia/Shanghai",
+    )
     spread_reveal_mode: Literal["combined", "step"] = model_field(
         default="combined",
         description="牌阵默认展示模式：combined 单条合并发送，step 逐张揭晓",
@@ -109,10 +124,10 @@ _PLUGIN_README = """
 
 支持 78 张韦特塔罗单牌、每日运势、5 套经典牌阵（含交互选牌）与图鉴检索。
 
-- 单牌占卜：`tarot [问题] [-m] [-d]` 或 `@bot 占卜 <问题>`
-- 每日运势：`tarot daily` 或 `今日塔罗`
-- 牌阵占卜：`tarot spread [牌阵名] [问题] [--pick] [--step]`
-- 图鉴查询：`tarot info <编号或牌名>` 或 `查塔罗 <牌名>`
+- 单牌占卜：`/tarot [问题] [-m] [-d]` 或 `@bot 占卜 <问题>`
+- 每日运势：`/tarot daily` 或 `今日塔罗`
+- 牌阵占卜：`/tarot spread [牌阵名] [问题] [--pick] [--step]`
+- 图鉴查询：`/tarot info <编号或牌名>` 或 `查塔罗 <牌名>`
 """
 
 metadata(
@@ -127,10 +142,7 @@ metadata(
 )
 
 _conf = plugin_config(TarotConfig)
-_daily_reset_salts: dict[str, int] = keeping(
-    "daily_reset_salts",
-    obj_factory=dict,
-)
+collect_disposes(clear_image_cache)
 _has_sender = F(lambda sess: sess.event.user is not None)
 
 
@@ -162,10 +174,6 @@ async def _get_deck() -> TarotDeck:
     return await asyncio.to_thread(load_deck, _conf.assets_dir)
 
 
-def _daily_salt_key(day: date, platform: str, user_id: str) -> str:
-    return f"{day.isoformat()}:{platform}:{user_id}"
-
-
 async def _build_daily_fortune(
     platform: str,
     user_id: str,
@@ -173,22 +181,21 @@ async def _build_daily_fortune(
     major_only: bool,
 ) -> MessageChain:
     deck = await _get_deck()
-    today = date.today()
-    salt = _daily_reset_salts.get(_daily_salt_key(today, platform, user_id), 0)
-    drawn = draw_daily(
+    drawn, day_label = await get_or_draw_daily(
         deck,
-        day=today,
         platform=platform,
         user_id=user_id,
-        salt=salt,
+        timezone_name=_conf.timezone,
         major_only=major_only or _conf.major_only_default,
     )
     return await render_daily_draw(
         deck,
         drawn,
-        day_label=today.isoformat(),
+        day_label=day_label,
         show_major_detail=_conf.show_major_detail,
         include_image=_conf.send_image,
+        image_format=_conf.image_format,
+        webp_quality=_conf.webp_quality,
     )
 
 
@@ -291,6 +298,8 @@ async def _run_spread_flow(
             question=topic,
             show_major_detail=_conf.show_major_detail,
             include_image=_conf.send_image,
+            image_format=_conf.image_format,
+            webp_quality=_conf.webp_quality,
         )
         for msg in steps[:-1]:
             await session.send(msg)
@@ -302,6 +311,8 @@ async def _run_spread_flow(
         question=topic,
         show_major_detail=_conf.show_major_detail,
         include_image=_conf.send_image,
+        image_format=_conf.image_format,
+        webp_quality=_conf.webp_quality,
     )
 
 
@@ -317,7 +328,7 @@ tarot_cmd = Alconna(
             help_text="仅从 22 张大阿卡纳抽取今日运势",
         ),
         alias=["今日", "运势"],
-        help_text="抽取今日专属固定塔罗运势",
+        help_text="抽取今日专属塔罗运势（当日落盘缓存）",
     ),
     Subcommand(
         "spread",
@@ -358,7 +369,7 @@ tarot_cmd = Alconna(
         "reset",
         Args["target_user?", str | At],
         alias=["重置"],
-        help_text="重置指定成员今日塔罗运势（需管理员权限）",
+        help_text="删除指定成员今日塔罗记录以便重抽（需管理员权限）",
     ),
     Option(
         "--major",
@@ -406,7 +417,7 @@ async def handle_tarot_single(
     major: Query[bool] = Query("major.value", False),
     detail: Query[bool] = Query("detail.value", False),
 ) -> MessageChain:
-    """Handle root ``tarot [question?]`` single-card divination."""
+    """Handle root ``/tarot [question?]`` single-card divination."""
     deck = await _get_deck()
     drawn = draw_single(
         deck,
@@ -419,6 +430,8 @@ async def handle_tarot_single(
         question=topic,
         show_major_detail=detail.result or _conf.show_major_detail,
         include_image=_conf.send_image,
+        image_format=_conf.image_format,
+        webp_quality=_conf.webp_quality,
     )
 
 
@@ -428,7 +441,7 @@ async def handle_tarot_daily(
     platform: str = deref(Account).platform,
     major: Query[bool] = Query("daily.major.value", False),
 ) -> MessageChain:
-    """Handle ``tarot daily`` deterministic daily fortune command."""
+    """Handle ``/tarot daily`` fortune backed by ``daily_tarot.json``."""
     return await _build_daily_fortune(
         platform,
         user_id,
@@ -445,7 +458,7 @@ async def handle_tarot_spread(
     step: Query[bool] = Query("spread.step.value", False),
     major: Query[bool] = Query("spread.major.value", False),
 ) -> str | MessageChain | None:
-    """Handle ``tarot spread`` multi-card spread divination."""
+    """Handle ``/tarot spread`` multi-card spread divination."""
     return await _run_spread_flow(
         session,
         spread_query=spread_name.result if spread_name.available else None,
@@ -468,7 +481,7 @@ async def handle_tarot_spreads() -> str:
 
 @disp.assign("info")
 async def handle_tarot_info(card_query: Match[str]) -> str | MessageChain:
-    """Handle ``tarot info <query>`` encyclopedia lookup."""
+    """Handle ``/tarot info <query>`` encyclopedia lookup."""
     deck = await _get_deck()
     card = find_card(deck, card_query.result)
     if card is None:
@@ -481,6 +494,8 @@ async def handle_tarot_info(card_query: Match[str]) -> str | MessageChain:
         card,
         show_major_detail=_conf.show_major_detail,
         include_image=_conf.send_image,
+        image_format=_conf.image_format,
+        webp_quality=_conf.webp_quality,
     )
 
 
@@ -492,7 +507,7 @@ async def handle_tarot_reset(
     caller_id: str = deref(User).id,
     platform: str = deref(Account).platform,
 ) -> str:
-    """Reset today's fortune salt for a member (admins/superusers only)."""
+    """Delete today's daily tarot record for a member (admins/superusers)."""
     ats = message[At]
     if ats and ats[0].id:
         uid = ats[0].id
@@ -505,8 +520,11 @@ async def handle_tarot_reset(
         )
     else:
         uid = caller_id
-    key = _daily_salt_key(date.today(), platform, uid)
-    _daily_reset_salts[key] = _daily_reset_salts.get(key, 0) + 1
+    await reset_daily_record(
+        platform=platform,
+        user_id=uid,
+        timezone_name=_conf.timezone,
+    )
     return f"🔄 已为用户 {uid} 重置今日塔罗运势，可重新抽取。"
 
 
@@ -558,6 +576,8 @@ async def on_card_lookup_regex(
         card,
         show_major_detail=_conf.show_major_detail,
         include_image=_conf.send_image,
+        image_format=_conf.image_format,
+        webp_quality=_conf.webp_quality,
     )
     await session.send(msg)
 
@@ -605,6 +625,8 @@ async def on_natural_divination(
         question=topic,
         show_major_detail=_conf.show_major_detail,
         include_image=_conf.send_image,
+        image_format=_conf.image_format,
+        webp_quality=_conf.webp_quality,
     )
     await session.send(reply)
 

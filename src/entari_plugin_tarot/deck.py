@@ -1,16 +1,13 @@
-# cspell:words Arcana Tarots Hierophantor blake
+# cspell:words Arcana Tarots Hierophantor
 """Immutable tarot deck models, dual-JSON loader, and pure drawing functions."""
 
-from __future__ import annotations
-
 import functools
-import hashlib
 import json
 import random
 import re
+import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 from typing import Final
 
@@ -394,25 +391,23 @@ def load_deck(custom_dir: str | Path | None = None) -> TarotDeck:
 def resolve_card_image_path(
     deck: TarotDeck,
     card: TarotCard,
-    *,
-    is_reversed: bool,
 ) -> Path:
-    """Return the absolute image path for a card in upright or reversed state.
+    """Return the absolute disk path for a card's upright original artwork.
+
+    Reversed cards are rotated 180 degrees in memory at render time from this
+    lossless upright source file.
 
     Args:
         deck: Loaded ``TarotDeck`` providing the root ``assets_dir``.
         card: Target ``TarotCard`` metadata.
-        is_reversed: ``True`` to select from ``Reverse/``, ``False`` for
-            upright artwork.
 
     Returns:
-        Resolved ``Path`` pointing to the card image file on disk.
+        Resolved ``Path`` pointing to the upright card image file on disk.
 
     Raises:
-        TarotDataError: If the target image file does not exist on disk.
+        TarotDataError: If the upright image file does not exist on disk.
     """
-    prefix = deck.assets_dir / "Reverse" if is_reversed else deck.assets_dir
-    target = prefix / card.image_rel_path
+    target = deck.assets_dir / card.image_rel_path
     if not target.is_file():
         raise TarotDataError(f"Card image file missing: {target}")
     return target
@@ -477,50 +472,23 @@ def draw_single(
     major_only: bool = False,
     rng: random.Random | None = None,
 ) -> DrawnCard:
-    """Draw a single random tarot card with 50/50 upright/reversed orientation.
+    """Draw a single tarot card using CSPRNG true randomness by default.
 
     Args:
         deck: Loaded ``TarotDeck``.
         major_only: Restrict pool to the 22 Major Arcana when ``True``.
-        rng: Optional ``random.Random`` instance for deterministic testing.
+        rng: Optional ``random.Random`` override; defaults to
+            ``secrets.SystemRandom()``.
 
     Returns:
         ``DrawnCard`` without a spread position.
     """
-    chooser = rng or random.SystemRandom()
+    chooser = rng or secrets.SystemRandom()
     pool = _candidate_cards(deck, major_only=major_only)
     return DrawnCard(
         card=chooser.choice(pool),
         is_reversed=bool(chooser.getrandbits(1)),
     )
-
-
-def draw_daily(
-    deck: TarotDeck,
-    *,
-    day: date,
-    platform: str,
-    user_id: str,
-    salt: int = 0,
-    major_only: bool = False,
-) -> DrawnCard:
-    """Draw a deterministic daily card scoped to date, platform, and user.
-
-    Args:
-        deck: Loaded ``TarotDeck``.
-        day: Calendar date anchoring the fortune.
-        platform: Satori platform identifier (for example ``"onebot"``).
-        user_id: Platform-scoped user identifier.
-        salt: Reset counter salt; incrementing produces a fresh draw that day.
-        major_only: Restrict pool to the 22 Major Arcana when ``True``.
-
-    Returns:
-        Deterministic ``DrawnCard`` for the given inputs.
-    """
-    payload = f"{day.isoformat()}|{platform}|{user_id}|{salt}".encode()
-    digest = hashlib.blake2b(payload, digest_size=16).digest()
-    seeded_rng = random.Random(int.from_bytes(digest, "big"))
-    return draw_single(deck, major_only=major_only, rng=seeded_rng)
 
 
 def parse_pick_numbers(
@@ -584,7 +552,8 @@ def draw_spread(
         pick_indices: Optional 1-based indices into the freshly shuffled deck
             chosen interactively by the user; matches ``spread.positions``.
         major_only: Restrict pool to the 22 Major Arcana when ``True``.
-        rng: Optional ``random.Random`` instance for deterministic testing.
+        rng: Optional ``random.Random`` override; defaults to
+            ``secrets.SystemRandom()``.
 
     Returns:
         Ordered tuple of ``DrawnCard`` matching ``spread.positions``.
@@ -593,7 +562,7 @@ def draw_spread(
         PickValidationError: If ``pick_indices`` count, uniqueness, or bounds
             are invalid for the candidate pool.
     """
-    chooser = rng or random.SystemRandom()
+    chooser = rng or secrets.SystemRandom()
     pool = list(_candidate_cards(deck, major_only=major_only))
     count = len(spread.positions)
     if pick_indices is None:
