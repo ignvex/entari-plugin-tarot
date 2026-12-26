@@ -12,6 +12,7 @@ from arclet.entari import Element, Image, MessageChain
 from arclet.entari.logger import log
 from PIL import Image as PILImage
 
+from entari_plugin_tarot.backdrop import pick_lucky_color
 from entari_plugin_tarot.deck import (
     DrawnCard,
     SpreadSpec,
@@ -20,14 +21,17 @@ from entari_plugin_tarot.deck import (
     resolve_card_image_path,
 )
 from entari_plugin_tarot.poster import (
+    INFO_CANVAS_WIDTH,
     BackdropLayout,
+    PosterFormat,
     PosterTheme,
     SpreadTextLayout,
     build_card_info_poster_html,
     build_poster_assets,
     build_single_poster_html,
     build_spread_poster_html,
-    render_poster_webp,
+    poster_mime,
+    render_poster_image,
     single_canvas_width,
     spread_canvas_width,
 )
@@ -115,7 +119,7 @@ def encode_card_bytes(
     card: TarotCard,
     *,
     is_reversed: bool,
-    image_format: ImageFormat = "webp",
+    image_format: ImageFormat = "original",
     webp_quality: int = 90,
 ) -> tuple[bytes, str]:
     """Encode a card image synchronously with 180-deg rotation and caching."""
@@ -157,7 +161,7 @@ async def load_card_image(
     card: TarotCard,
     *,
     is_reversed: bool,
-    image_format: ImageFormat = "webp",
+    image_format: ImageFormat = "original",
     webp_quality: int = 90,
 ) -> Image:
     """Load, optionally rotate, and encode a card ``Image`` off the loop."""
@@ -201,38 +205,54 @@ def format_drawn_meaning(
     return "\n".join(lines)
 
 
+def _poster_image(raw: bytes, image_format: PosterFormat, stem: str) -> Image:
+    mime, ext = poster_mime(image_format)
+    return Image.of(raw=raw, mime=mime, name=f"{stem}.{ext}")
+
+
 async def _try_render_single_poster(
     deck: TarotDeck,
     drawn: DrawnCard,
     *,
-    eyebrow: str | None,
+    eyebrow: str | None = None,
+    eyebrow_meta: str | None = None,
+    topic: str | None = None,
+    with_lucky: bool = False,
     show_major_detail: bool,
     poster_theme: PosterTheme,
     poster_quality: int,
+    poster_format: PosterFormat,
     font_path: str | None,
     image_name: str,
 ) -> MessageChain | None:
     try:
         assets = await build_poster_assets(deck, (drawn,), tier="single")
+        lucky = (
+            await asyncio.to_thread(pick_lucky_color, assets[0][1])
+            if with_lucky
+            else None
+        )
         markup = build_single_poster_html(
             drawn,
             image_src=assets[0][0],
             eyebrow=eyebrow,
+            eyebrow_meta=eyebrow_meta,
+            topic=topic,
             show_major_detail=show_major_detail,
+            lucky=lucky,
         )
         width = single_canvas_width(drawn, show_major_detail=show_major_detail)
-        webp = await render_poster_webp(
+        raw = await render_poster_image(
             markup,
             assets,
             width=width,
+            image_format=poster_format,
             quality=poster_quality,
             theme=poster_theme,
             backdrop_layout="single",
             font_path=font_path,
         )
-        return MessageChain(
-            [Image.of(raw=webp, mime="image/webp", name=image_name)]
-        )
+        return MessageChain([_poster_image(raw, poster_format, image_name)])
     except Exception as err:
         log.warning(
             f"[Tarot] Poster render failed, falling back to classic: {err}"
@@ -247,25 +267,26 @@ async def render_single_draw(
     question: str | None = None,
     show_major_detail: bool = True,
     include_image: bool = True,
-    image_format: ImageFormat = "webp",
+    image_format: ImageFormat = "original",
     webp_quality: int = 90,
     render_mode: RenderMode = "poster",
     poster_theme: PosterTheme = "auto",
-    poster_quality: int = 88,
+    poster_quality: int = 92,
+    poster_format: PosterFormat = "jpeg",
     font_path: str | None = None,
 ) -> MessageChain:
     """Build a ``MessageChain`` for a single-card tarot reading."""
     topic = question.strip() if question else ""
     if include_image and render_mode == "poster":
-        eyebrow = topic or None
-        name = f"{drawn.card.name}_{drawn.orientation_label}_poster.webp"
+        name = f"{drawn.card.name}_{drawn.orientation_label}_poster"
         if poster := await _try_render_single_poster(
             deck,
             drawn,
-            eyebrow=eyebrow,
+            topic=topic or None,
             show_major_detail=show_major_detail,
             poster_theme=poster_theme,
             poster_quality=poster_quality,
+            poster_format=poster_format,
             font_path=font_path,
             image_name=name,
         ):
@@ -296,23 +317,27 @@ async def render_daily_draw(
     day_label: str,
     show_major_detail: bool = True,
     include_image: bool = True,
-    image_format: ImageFormat = "webp",
+    image_format: ImageFormat = "original",
     webp_quality: int = 90,
     render_mode: RenderMode = "poster",
     poster_theme: PosterTheme = "auto",
-    poster_quality: int = 88,
+    poster_quality: int = 92,
+    poster_format: PosterFormat = "jpeg",
     font_path: str | None = None,
 ) -> MessageChain:
     """Build a ``MessageChain`` for a user's daily fortune card."""
     if include_image and render_mode == "poster":
-        name = f"daily_{day_label}_{drawn.card.card_id}.webp"
+        name = f"daily_{day_label}_{drawn.card.card_id}"
         if poster := await _try_render_single_poster(
             deck,
             drawn,
-            eyebrow=f"今日塔罗 · {day_label}",
+            eyebrow="今日塔罗",
+            eyebrow_meta=day_label,
+            with_lucky=True,
             show_major_detail=show_major_detail,
             poster_theme=poster_theme,
             poster_quality=poster_quality,
+            poster_format=poster_format,
             font_path=font_path,
             image_name=name,
         ):
@@ -388,12 +413,13 @@ async def render_spread_combined(
     question: str | None = None,
     show_major_detail: bool = False,
     include_image: bool = True,
-    image_format: ImageFormat = "webp",
+    image_format: ImageFormat = "original",
     webp_quality: int = 90,
     render_mode: RenderMode = "poster",
     poster_theme: PosterTheme = "auto",
     spread_text_layout: SpreadTextLayout = "reading_list",
-    poster_quality: int = 88,
+    poster_quality: int = 92,
+    poster_format: PosterFormat = "jpeg",
     font_path: str | None = None,
 ) -> MessageChain:
     """Build a single consolidated ``MessageChain`` for a multi-card spread."""
@@ -411,23 +437,18 @@ async def render_spread_combined(
             )
             width = spread_canvas_width(len(draws), spread.key)
             layout = _spread_backdrop_layout(spread, len(draws))
-            webp = await render_poster_webp(
+            raw = await render_poster_image(
                 markup,
                 assets,
                 width=width,
+                image_format=poster_format,
                 quality=poster_quality,
                 theme=poster_theme,
                 backdrop_layout=layout,
                 font_path=font_path,
             )
             return MessageChain(
-                [
-                    Image.of(
-                        raw=webp,
-                        mime="image/webp",
-                        name=f"{spread.key}_spread.webp",
-                    )
-                ]
+                [_poster_image(raw, poster_format, f"{spread.key}_spread")]
             )
         except Exception as err:
             log.warning(
@@ -468,11 +489,12 @@ async def render_spread_steps(
     question: str | None = None,
     show_major_detail: bool = True,
     include_image: bool = True,
-    image_format: ImageFormat = "webp",
+    image_format: ImageFormat = "original",
     webp_quality: int = 90,
     render_mode: RenderMode = "poster",
     poster_theme: PosterTheme = "auto",
-    poster_quality: int = 88,
+    poster_quality: int = 92,
+    poster_format: PosterFormat = "jpeg",
     font_path: str | None = None,
 ) -> list[MessageChain]:
     """Build per-card ``MessageChain`` steps for sequential spread reveal."""
@@ -483,18 +505,18 @@ async def render_spread_steps(
         for idx, item in enumerate(draws, start=1):
             pos = item.position
             slot_label = pos.title if pos else f"第 {idx} 张"
-            eyebrow = f"{spread.name} [{idx}/{total}] · {slot_label}"
-            if topic:
-                eyebrow = f"{eyebrow}｜{topic}"
             poster = await _try_render_single_poster(
                 deck,
                 item,
-                eyebrow=eyebrow,
+                eyebrow=f"{spread.name} · {slot_label}",
+                eyebrow_meta=f"{idx} / {total}",
+                topic=topic or None,
                 show_major_detail=show_major_detail,
                 poster_theme=poster_theme,
                 poster_quality=poster_quality,
+                poster_format=poster_format,
                 font_path=font_path,
-                image_name=f"{spread.key}_step_{idx}.webp",
+                image_name=f"{spread.key}_step_{idx}",
             )
             if poster is not None:
                 messages.append(poster)
@@ -503,7 +525,10 @@ async def render_spread_steps(
                 await render_single_draw(
                     deck,
                     item,
-                    question=eyebrow,
+                    question=(
+                        f"{spread.name} [{idx}/{total}] · {slot_label}"
+                        + (f"｜{topic}" if topic else "")
+                    ),
                     show_major_detail=show_major_detail,
                     include_image=True,
                     image_format=image_format,
@@ -547,11 +572,12 @@ async def render_card_info(
     *,
     show_major_detail: bool = True,
     include_image: bool = True,
-    image_format: ImageFormat = "webp",
+    image_format: ImageFormat = "original",
     webp_quality: int = 90,
     render_mode: RenderMode = "poster",
     poster_theme: PosterTheme = "auto",
-    poster_quality: int = 88,
+    poster_quality: int = 92,
+    poster_format: PosterFormat = "jpeg",
     font_path: str | None = None,
 ) -> MessageChain:
     """Build a ``MessageChain`` displaying encyclopedia details for one card."""
@@ -564,23 +590,18 @@ async def render_card_info(
                 image_src=assets[0][0],
                 show_major_detail=show_major_detail,
             )
-            webp = await render_poster_webp(
+            raw = await render_poster_image(
                 markup,
                 assets,
-                width=484,
+                width=INFO_CANVAS_WIDTH,
+                image_format=poster_format,
                 quality=poster_quality,
                 theme=poster_theme,
                 backdrop_layout="single",
                 font_path=font_path,
             )
             return MessageChain(
-                [
-                    Image.of(
-                        raw=webp,
-                        mime="image/webp",
-                        name=f"info_{card.card_id}.webp",
-                    )
-                ]
+                [_poster_image(raw, poster_format, f"info_{card.card_id}")]
             )
         except Exception as err:
             log.warning(

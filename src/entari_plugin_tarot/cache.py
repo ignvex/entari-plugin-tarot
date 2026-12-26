@@ -23,10 +23,10 @@ from entari_plugin_tarot.deck import (
 CardTier: TypeAlias = Literal["single", "spread"]
 
 TIER_SPECS: Final[dict[CardTier, tuple[tuple[int, int], int]]] = {
-    "single": ((288, 576), 90),
+    "single": ((336, 672), 90),
     "spread": ((228, 456), 90),
 }
-_CACHE_DIR_NAME: Final[str] = "thumbs_v4"
+_CACHE_DIR_NAME: Final[str] = "thumbs_v5"
 _DEFAULT_TIERS: Final[tuple[CardTier, ...]] = ("single", "spread")
 
 
@@ -180,7 +180,7 @@ async def get_card_thumbnail(
     Args:
         deck: Loaded ``TarotDeck`` providing the asset root path.
         card: Target ``TarotCard`` metadata.
-        tier: Target preset (``"single"`` 288x576 or ``"spread"`` 228x456).
+        tier: Target preset (``"single"`` 336x672 or ``"spread"`` 228x456).
         is_reversed: ``True`` to rotate 180 degrees after resizing.
         cache_dir: Optional override directory for persistent WebP thumbnails.
 

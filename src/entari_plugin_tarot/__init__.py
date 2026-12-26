@@ -65,6 +65,7 @@ from entari_plugin_tarot.deck import (
     parse_pick_numbers,
 )
 from entari_plugin_tarot.poster import (
+    PosterFormat,
     PosterTheme,
     SpreadTextLayout,
     dispose_poster_engine,
@@ -110,7 +111,7 @@ class TarotConfig(BasicConfModel):
         default="auto",
         description=(
             "毛玻璃色调：auto 按白色/黑色牌款自适应浅调与深调（默认），"
-            "mist 强制浅调柔雾，slate 强制暗调流光"
+            "mist 强制珍珠白浅调，slate 强制午夜金深调"
         ),
     )
     spread_text_layout: SpreadTextLayout = model_field(
@@ -120,9 +121,13 @@ class TarotConfig(BasicConfModel):
             "card_column 3/4牌随牌宽分列"
         ),
     )
+    poster_format: PosterFormat = model_field(
+        default="jpeg",
+        description="签卡输出格式：jpeg（4:4:4 全色度，默认）或 png 无损",
+    )
     poster_quality: int = model_field(
-        default=88,
-        description="签卡 WebP 压缩质量（1~100），配合 2x 高清渲染保证文字锐利",
+        default=92,
+        description="签卡 JPEG 质量（1~100），仅 poster_format 为 jpeg 时生效",
     )
     warmup_on_startup: bool = model_field(
         default=True,
@@ -133,8 +138,8 @@ class TarotConfig(BasicConfModel):
         description="自定义中文字体路径，留空优先复用 htmlrender 或内置字体",
     )
     image_format: ImageFormat = model_field(
-        default="webp",
-        description="classic 模式输出格式：webp 转码或 original 原格式",
+        default="original",
+        description="classic 模式输出：original 无损原图（默认）或 webp 转码",
     )
     webp_quality: int = model_field(
         default=90,
@@ -292,6 +297,7 @@ async def _build_daily_fortune(
         render_mode=_conf.render_mode,
         poster_theme=_conf.poster_theme,
         poster_quality=_conf.poster_quality,
+        poster_format=_conf.poster_format,
         font_path=_conf.font_path,
     )
 
@@ -400,6 +406,7 @@ async def _run_spread_flow(
             render_mode=_conf.render_mode,
             poster_theme=_conf.poster_theme,
             poster_quality=_conf.poster_quality,
+            poster_format=_conf.poster_format,
             font_path=_conf.font_path,
         )
         for msg in steps[:-1]:
@@ -418,6 +425,7 @@ async def _run_spread_flow(
         poster_theme=_conf.poster_theme,
         spread_text_layout=_conf.spread_text_layout,
         poster_quality=_conf.poster_quality,
+        poster_format=_conf.poster_format,
         font_path=_conf.font_path,
     )
 
@@ -541,6 +549,7 @@ async def handle_tarot_single(
         render_mode=_conf.render_mode,
         poster_theme=_conf.poster_theme,
         poster_quality=_conf.poster_quality,
+        poster_format=_conf.poster_format,
         font_path=_conf.font_path,
     )
 
@@ -609,6 +618,7 @@ async def handle_tarot_info(card_query: Match[str]) -> str | MessageChain:
         render_mode=_conf.render_mode,
         poster_theme=_conf.poster_theme,
         poster_quality=_conf.poster_quality,
+        poster_format=_conf.poster_format,
         font_path=_conf.font_path,
     )
 
@@ -695,6 +705,7 @@ async def on_card_lookup_regex(
         render_mode=_conf.render_mode,
         poster_theme=_conf.poster_theme,
         poster_quality=_conf.poster_quality,
+        poster_format=_conf.poster_format,
         font_path=_conf.font_path,
     )
     await session.send(msg)
@@ -748,6 +759,7 @@ async def on_natural_divination(
         render_mode=_conf.render_mode,
         poster_theme=_conf.poster_theme,
         poster_quality=_conf.poster_quality,
+        poster_format=_conf.poster_format,
         font_path=_conf.font_path,
     )
     await session.send(reply)
