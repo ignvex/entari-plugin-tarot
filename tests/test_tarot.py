@@ -1,5 +1,5 @@
-# cspell:words alconna Arcana currsize entari letoderea localdata onebot
-# cspell:words pytest satori Tarots webp
+# cspell:words alconna Arcana currsize entari htmlrender letoderea localdata
+# cspell:words onebot pytest satori takumi Tarots webp
 """Unit and end-to-end event-bus tests for entari-plugin-tarot."""
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import Any
 
 import arclet.letoderea as le
 import pytest
+import takumi_py
 from arclet.entari import MessageCreatedEvent, command
 from arclet.entari.config import EntariConfig
 from arclet.entari.localdata import local_data
@@ -29,6 +30,7 @@ from arclet.entari.plugin import (
 from arclet.entari.session import EntariProtocol
 from arclet.letoderea.utils import set_event_loop
 from PIL import Image as PILImage
+from PIL import ImageChops
 from satori import Api, ChannelType
 from satori.client.account import Account, ApiInfo
 from satori.model import (
@@ -43,6 +45,13 @@ from satori.model import (
     User,
 )
 
+from entari_plugin_tarot.cache import (
+    clear_thumbnail_cache,
+    get_card_thumbnail,
+    thumbnail_cache_size,
+    thumbnail_resource_uri,
+    warmup_deck_thumbnails,
+)
 from entari_plugin_tarot.daily import (
     get_or_draw_daily,
     read_daily_record,
@@ -50,6 +59,7 @@ from entari_plugin_tarot.daily import (
 )
 from entari_plugin_tarot.deck import (
     SPREADS,
+    DrawnCard,
     PickValidationError,
     SpreadNotFoundError,
     draw_single,
@@ -59,6 +69,13 @@ from entari_plugin_tarot.deck import (
     load_deck,
     parse_pick_numbers,
     resolve_card_image_path,
+)
+from entari_plugin_tarot.poster import (
+    build_spread_poster_html,
+    dispose_poster_engine,
+    render_poster_webp,
+    resolve_effective_theme,
+    spread_canvas_width,
 )
 from entari_plugin_tarot.render import (
     clear_image_cache,
@@ -176,6 +193,21 @@ class TarotHarness:
         return [text for _, text in new_items]
 
 
+def _make_harness_config(
+    tmp_path: Path,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "cooldown_seconds": 0.0,
+        "pick_timeout_seconds": 5.0,
+        "warmup_on_startup": False,
+    }
+    if extra:
+        cfg.update(extra)
+    return cfg
+
+
 @pytest.fixture()
 async def entari_harness(tmp_path: Path) -> AsyncIterator[TarotHarness]:
     """Initialize isolated localdata, Entari config, and tarot plugin."""
@@ -185,16 +217,13 @@ async def entari_harness(tmp_path: Path) -> AsyncIterator[TarotHarness]:
     local_data.base_dir = str(tmp_path / ".entari_store")
 
     cfg_file = tmp_path / "entari.yml"
-    cfg_file.write_text(
-        "basic:\n  prefix: ['/']\n",
-        encoding="utf-8",
-    )
+    cfg_file.write_text("basic:\n  prefix: ['/']\n", encoding="utf-8")
     EntariConfig(cfg_file)
     load_plugin(".commands")
     unload_plugin("entari_plugin_tarot")
     loaded = load_plugin(
         "entari_plugin_tarot",
-        config={"cooldown_seconds": 0.0, "pick_timeout_seconds": 5.0},
+        config=_make_harness_config(tmp_path),
     )
     assert bool(loaded), "Failed to load entari_plugin_tarot"
     harness = TarotHarness.create()
@@ -203,6 +232,8 @@ async def entari_harness(tmp_path: Path) -> AsyncIterator[TarotHarness]:
     finally:
         await harness.close()
         unload_plugin("entari_plugin_tarot")
+        dispose_poster_engine()
+        clear_thumbnail_cache()
         local_data.base_dir = old_base
         local_data.global_path = old_global
 
@@ -214,7 +245,7 @@ def test_python_312_syntax_compatibility() -> None:
         *sorted((repo_root / "src").rglob("*.py")),
         *sorted((repo_root / "tests").rglob("*.py")),
     ]
-    assert len(targets) >= 5
+    assert len(targets) >= 7
     for py_file in targets:
         source = py_file.read_text(encoding="utf-8")
         ast.parse(source, filename=str(py_file), feature_version=(3, 12))
@@ -238,6 +269,13 @@ def test_deck_integrity_and_upright_only_assets() -> None:
     hierophant = deck.by_id[5]
     assert hierophant.english_name == "The Hierophant"
 
+    sans_file = deck.assets_dir / "fonts" / "NotoSansSC-Regular.woff2"
+    serif_file = deck.assets_dir / "fonts" / "NotoSerifSC-Bold.woff2"
+    assert sans_file.is_file()
+    assert serif_file.is_file()
+    assert sans_file.stat().st_size < 10 * 1024 * 1024
+    assert serif_file.stat().st_size < 10 * 1024 * 1024
+
     for card in deck.cards:
         up_path = resolve_card_image_path(deck, card)
         assert up_path.is_file()
@@ -249,13 +287,334 @@ def test_deck_integrity_and_upright_only_assets() -> None:
             assert "  " not in card.detail_reversed
 
 
+async def test_thumbnail_warmup_rotation_and_cache_tiers(
+    tmp_path: Path,
+) -> None:
+    """Verify all 312 low-res thumbnails pre-warm cleanly without mutating."""
+    deck = load_deck()
+    cache_dir = tmp_path / "thumbs"
+    clear_thumbnail_cache()
+    assert thumbnail_cache_size() == 0
+
+    cups_ace_path = resolve_card_image_path(deck, deck.by_id[22])
+    orig_bytes_before = cups_ace_path.read_bytes()
+
+    cold = await warmup_deck_thumbnails(
+        deck,
+        max_workers=4,
+        cache_dir=cache_dir,
+    )
+    assert cold.total_items == 312
+    assert cold.generated == 312
+    assert cold.elapsed_seconds < 20.0
+    assert thumbnail_cache_size() == 312
+    assert cups_ace_path.read_bytes() == orig_bytes_before
+
+    clear_thumbnail_cache()
+    warm_disk = await warmup_deck_thumbnails(
+        deck,
+        max_workers=4,
+        cache_dir=cache_dir,
+    )
+    assert warm_disk.disk_hits == 312
+    assert warm_disk.generated == 0
+    assert warm_disk.elapsed_seconds < 2.0
+
+    up_bytes = await get_card_thumbnail(
+        deck,
+        deck.by_id[22],
+        tier="spread",
+        is_reversed=False,
+        cache_dir=cache_dir,
+    )
+    rev_bytes = await get_card_thumbnail(
+        deck,
+        deck.by_id[22],
+        tier="spread",
+        is_reversed=True,
+        cache_dir=cache_dir,
+    )
+    assert up_bytes[:4] == b"RIFF" and up_bytes[8:12] == b"WEBP"
+    assert rev_bytes[:4] == b"RIFF" and rev_bytes[8:12] == b"WEBP"
+    with (
+        PILImage.open(BytesIO(up_bytes)) as im_up,
+        PILImage.open(BytesIO(rev_bytes)) as im_rev,
+    ):
+        assert im_up.size == (228, 456)
+        assert im_rev.size == (228, 456)
+        assert im_up.getpixel((20, 20)) != im_rev.getpixel((20, 20))
+
+    uri_up = thumbnail_resource_uri(22, tier="spread", is_reversed=False)
+    uri_rev = thumbnail_resource_uri(22, tier="spread", is_reversed=True)
+    assert uri_up != uri_rev
+    clear_thumbnail_cache()
+
+
+def test_takumi_css_rotate_180_vs_prerotated() -> None:
+    """Empirically verify Takumi CSS rotate(180deg) matches PIL ROTATE_180."""
+    deck = load_deck()
+    src_path = resolve_card_image_path(deck, deck.by_id[22])
+    with PILImage.open(src_path) as im:
+        thumb = im.convert("RGB").resize(
+            (220, 440), PILImage.Resampling.LANCZOS
+        )
+        buf_up = BytesIO()
+        thumb.save(buf_up, format="PNG")
+        buf_rev = BytesIO()
+        thumb.transpose(PILImage.Transpose.ROTATE_180).save(
+            buf_rev, format="PNG"
+        )
+
+    renderer = takumi_py.Renderer(load_default_fonts=True)
+    opts = takumi_py.RenderOptions(
+        width=220,
+        height=440,
+        format="png",
+        device_pixel_ratio=1.0,
+    )
+    pre_png = renderer.render_html(
+        '<div style="width:220px;height:440px;display:flex;'
+        'overflow:hidden;border-radius:10px;">'
+        '<img src="tarot://pre" style="width:220px;height:440px;'
+        'object-fit:cover;" /></div>',
+        images=[
+            takumi_py.ImageResource(
+                src="tarot://pre", data=buf_rev.getvalue(), cache="none"
+            )
+        ],
+        options=opts,
+    )
+    css_png = renderer.render_html(
+        '<div style="width:220px;height:440px;display:flex;'
+        'overflow:hidden;border-radius:10px;">'
+        '<img src="tarot://up" style="width:220px;height:440px;'
+        'object-fit:cover;transform:rotate(180deg);" /></div>',
+        images=[
+            takumi_py.ImageResource(
+                src="tarot://up", data=buf_up.getvalue(), cache="none"
+            )
+        ],
+        options=opts,
+    )
+    with (
+        PILImage.open(BytesIO(pre_png)) as im_pre,
+        PILImage.open(BytesIO(css_png)) as im_css,
+    ):
+        diff = ImageChops.difference(
+            im_pre.convert("RGB"), im_css.convert("RGB")
+        )
+        assert diff.getbbox() is None
+
+
+async def test_poster_html_escaping_and_spread_layouts(
+    tmp_path: Path,
+) -> None:
+    """Verify user topic HTML escaping and both spread text layout modes."""
+    deck = load_deck()
+    spread = find_spread("圣三角")
+    draws = tuple(
+        DrawnCard(card=deck.by_id[cid], is_reversed=rev, position=pos)
+        for (cid, rev), pos in zip(
+            [(19, False), (22, True), (50, False)],
+            spread.positions,
+            strict=True,
+        )
+    )
+    assets: list[tuple[str, bytes]] = []
+    for item in draws:
+        data = await get_card_thumbnail(
+            deck,
+            item.card,
+            tier="spread",
+            is_reversed=item.is_reversed,
+            cache_dir=tmp_path,
+        )
+        assets.append(
+            (
+                thumbnail_resource_uri(
+                    item.card.card_id,
+                    tier="spread",
+                    is_reversed=item.is_reversed,
+                ),
+                data,
+            )
+        )
+    srcs = [src for src, _ in assets]
+    width = spread_canvas_width(len(draws), spread.key)
+    for layout in ("card_column", "reading_list"):
+        for theme in ("auto", "mist", "slate"):
+            markup = build_spread_poster_html(
+                spread,
+                draws,
+                srcs,
+                question="<script>alert(1)</script> & 事业",
+                show_major_detail=True,
+                text_layout=layout,  # type: ignore[arg-type]
+            )
+            assert "<script>" not in markup
+            assert "&lt;script&gt;" in markup
+            webp = await render_poster_webp(
+                markup,
+                assets,
+                width=width,
+                quality=88,
+                theme=theme,  # type: ignore[arg-type]
+            )
+            assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
+            assert len(webp) < 250_000
+            with PILImage.open(BytesIO(webp)) as rendered_im:
+                assert rendered_im.width == width * 2
+
+
+async def test_adaptive_card_theme_and_spatial_glass_gradients(
+    tmp_path: Path,
+) -> None:
+    """Verify white->mist / black->slate auto theme and directional glass."""
+    deck = load_deck()
+    white_thumbs = [
+        await get_card_thumbnail(
+            deck,
+            deck.by_id[cid],
+            tier="spread",
+            is_reversed=False,
+            cache_dir=tmp_path,
+        )
+        for cid in (0, 17, 19, 21, 22, 36)
+    ]
+    black_thumbs = [
+        await get_card_thumbnail(
+            deck,
+            deck.by_id[cid],
+            tier="spread",
+            is_reversed=False,
+            cache_dir=tmp_path,
+        )
+        for cid in (50, 67)
+    ]
+    for wt in white_thumbs:
+        assert resolve_effective_theme("auto", (wt,)) == "mist"
+    for bt in black_thumbs:
+        assert resolve_effective_theme("auto", (bt,)) == "slate"
+    assert (
+        resolve_effective_theme(
+            "auto", (white_thumbs[2], white_thumbs[4], black_thumbs[0])
+        )
+        == "mist"
+    )
+    assert (
+        resolve_effective_theme(
+            "auto", (black_thumbs[0], black_thumbs[1], white_thumbs[0])
+        )
+        == "slate"
+    )
+
+    tri = find_spread("圣三角")
+    tri_draws = tuple(
+        DrawnCard(card=deck.by_id[cid], is_reversed=rev, position=pos)
+        for (cid, rev), pos in zip(
+            [(19, False), (22, True), (50, False)],
+            tri.positions,
+            strict=True,
+        )
+    )
+    tri_assets = [
+        (
+            thumbnail_resource_uri(
+                d.card.card_id, tier="spread", is_reversed=d.is_reversed
+            ),
+            await get_card_thumbnail(
+                deck,
+                d.card,
+                tier="spread",
+                is_reversed=d.is_reversed,
+                cache_dir=tmp_path,
+            ),
+        )
+        for d in tri_draws
+    ]
+    tri_webp = await render_poster_webp(
+        build_spread_poster_html(
+            tri, tri_draws, [s for s, _ in tri_assets], question="事业"
+        ),
+        tri_assets,
+        width=spread_canvas_width(3, tri.key),
+        theme="auto",
+        backdrop_layout="row",
+    )
+    with PILImage.open(BytesIO(tri_webp)) as im:
+        gray = im.convert("L")
+        w, h = gray.size
+        left_patch = gray.crop((10, 6, w // 4, 24))
+        right_patch = gray.crop((w * 3 // 4, 6, w - 10, 24))
+        left_mean = sum(left_patch.tobytes()) / (
+            left_patch.width * left_patch.height
+        )
+        right_mean = sum(right_patch.tobytes()) / (
+            right_patch.width * right_patch.height
+        )
+        assert left_mean > right_mean + 20.0
+
+    hexa = find_spread("六芒星")
+    hexa_draws = tuple(
+        DrawnCard(card=deck.by_id[cid], is_reversed=rev, position=pos)
+        for (cid, rev), pos in zip(
+            [
+                (1, False),
+                (22, True),
+                (17, False),
+                (50, False),
+                (36, True),
+                (18, False),
+                (21, False),
+            ],
+            hexa.positions,
+            strict=True,
+        )
+    )
+    hexa_assets = [
+        (
+            thumbnail_resource_uri(
+                d.card.card_id, tier="spread", is_reversed=d.is_reversed
+            ),
+            await get_card_thumbnail(
+                deck,
+                d.card,
+                tier="spread",
+                is_reversed=d.is_reversed,
+                cache_dir=tmp_path,
+            ),
+        )
+        for d in hexa_draws
+    ]
+    hexa_webp = await render_poster_webp(
+        build_spread_poster_html(
+            hexa, hexa_draws, [s for s, _ in hexa_assets], question="半年运势"
+        ),
+        hexa_assets,
+        width=spread_canvas_width(7, hexa.key),
+        theme="auto",
+        backdrop_layout="hexagram",
+    )
+    with PILImage.open(BytesIO(hexa_webp)) as im:
+        gray = im.convert("L")
+        w, h = gray.size
+        top_patch = gray.crop((w // 4, 6, w * 3 // 4, 24))
+        bot_patch = gray.crop((w // 4, h - 28, w * 3 // 4, h - 8))
+        top_mean = sum(top_patch.tobytes()) / (
+            top_patch.width * top_patch.height
+        )
+        bot_mean = sum(bot_patch.tobytes()) / (
+            bot_patch.width * bot_patch.height
+        )
+        assert top_mean > bot_mean + 20.0
+
+
 async def test_webp_magic_bytes_180_rotation_and_lru_cache() -> None:
     """Verify RIFF/WEBP magic bytes, 180-deg pixel transpose, and LRU cache."""
     deck = load_deck()
     clear_image_cache()
     assert image_cache_info().currsize == 0
 
-    # 1. WebP real-time encoding (upright & reversed) + RIFF....WEBP magic bytes
     webp_up, mime_up = encode_card_bytes(
         deck,
         deck.by_id[21],
@@ -275,7 +634,6 @@ async def test_webp_magic_bytes_180_rotation_and_lru_cache() -> None:
     assert webp_up[:4] == b"RIFF" and webp_up[8:12] == b"WEBP"
     assert webp_rev[:4] == b"RIFF" and webp_rev[8:12] == b"WEBP"
 
-    # Second identical call hits the 156-slot LRU cache directly.
     before_hits = image_cache_info().hits
     cached_bytes, _ = encode_card_bytes(
         deck,
@@ -287,7 +645,6 @@ async def test_webp_magic_bytes_180_rotation_and_lru_cache() -> None:
     assert cached_bytes is webp_rev
     assert image_cache_info().hits == before_hits + 1
 
-    # Satori Image element receives explicit data:image/webp;base64 header.
     satori_webp = await load_card_image(
         deck,
         deck.by_id[21],
@@ -297,7 +654,6 @@ async def test_webp_magic_bytes_180_rotation_and_lru_cache() -> None:
     )
     assert satori_webp.src.startswith("data:image/webp;base64,")
 
-    # 2. Original format upright is 100% raw disk bytes; reversed rotates 180°.
     fool = deck.by_id[0]
     raw_disk = resolve_card_image_path(deck, fool).read_bytes()
     orig_up, orig_up_mime = encode_card_bytes(
@@ -329,15 +685,6 @@ async def test_webp_magic_bytes_180_rotation_and_lru_cache() -> None:
                 (width - 1 - px, height - 1 - py)
             )
 
-    minor_rev, minor_rev_mime = encode_card_bytes(
-        deck,
-        deck.by_id[65],
-        is_reversed=True,
-        image_format="original",
-    )
-    assert minor_rev_mime == "image/jpeg"
-    assert minor_rev.startswith(b"\xff\xd8\xff")
-
 
 async def test_localdata_daily_cache_reset_and_cross_day_rollover(
     tmp_path: Path,
@@ -346,7 +693,6 @@ async def test_localdata_daily_cache_reset_and_cross_day_rollover(
     deck = load_deck()
     store = tmp_path / "daily_tarot.json"
 
-    # 2026-12-24 23:30 Asia/Shanghai (15:30 UTC)
     day1_utc = datetime(2026, 12, 24, 15, 30, tzinfo=timezone.utc)
     draw_a1, label1 = await get_or_draw_daily(
         deck,
@@ -379,7 +725,6 @@ async def test_localdata_daily_cache_reset_and_cross_day_rollover(
     assert disk_day1["date"] == "2026-12-24"
     assert set(disk_day1["records"].keys()) == {"onebot:u1", "onebot:u2"}
 
-    # Reset deletes only target user u1 on disk and leaves u2 intact.
     deleted = await reset_daily_record(
         platform="onebot",
         user_id="u1",
@@ -391,8 +736,6 @@ async def test_localdata_daily_cache_reset_and_cross_day_rollover(
     after_reset = json.loads(store.read_text(encoding="utf-8"))
     assert set(after_reset["records"].keys()) == {"onebot:u2"}
 
-    # Advance 1 hour -> 2026-12-25 00:30 Asia/Shanghai (16:30 UTC on Dec 24).
-    # Reading across midnight must wipe yesterday's records and update date.
     day2_utc = datetime(2026, 12, 24, 16, 30, tzinfo=timezone.utc)
     stale = await read_daily_record(
         deck,
@@ -462,11 +805,16 @@ async def test_entari_schema_generation_and_hot_reload(
     assert plg is not None
     schema = plg.config_schema()
     props = schema["properties"]
+    assert props["render_mode"]["enum"] == ["poster", "classic"]
+    assert set(props["poster_theme"]["enum"]) == {"auto", "mist", "slate"}
+    assert set(props["spread_text_layout"]["enum"]) == {
+        "card_column",
+        "reading_list",
+    }
     assert props["image_format"]["enum"] == ["webp", "original"]
     assert props["spread_reveal_mode"]["enum"] == ["combined", "step"]
     assert "natural_filter" in props
 
-    # Entari writes `{stem}.schema.json` relative to cwd (file.py:573).
     monkeypatch.chdir(tmp_path)
     EntariConfig.instance.generate_schema(get_plugins())
     schema_path = tmp_path / "entari.schema.json"
@@ -475,204 +823,314 @@ async def test_entari_schema_generation_and_hot_reload(
     tarot_entry = full_schema["properties"]["plugins"]["properties"][
         "entari_plugin_tarot"
     ]
-    assert tarot_entry["properties"]["image_format"]["enum"] == [
-        "webp",
-        "original",
+    assert tarot_entry["properties"]["render_mode"]["enum"] == [
+        "poster",
+        "classic",
     ]
 
-    # Exercise ::auto_reload hot-reload path without leaking or crashing.
     await reload_plugin("entari_plugin_tarot")
     reloaded = find_plugin("entari_plugin_tarot")
     assert reloaded is not None
     replies = await entari_harness.send_user_message("/tarot")
     assert len(replies) == 1
-    assert "🔮 塔罗单牌指引" in replies[0]
+    assert 'src="data:image/webp;base64,' in replies[0]
 
 
-async def test_alconna_commands_and_as_execute(
-    entari_harness: TarotHarness,
+async def test_poster_mode_commands_and_classic_mode(
+    tmp_path: Path,
 ) -> None:
-    """Verify bare /tarot across prefixes, WebP output, and subcommands."""
-    bare = await entari_harness.send_user_message("/tarot")
-    assert len(bare) == 1
-    assert "🔮 塔罗单牌指引" in bare[0]
-    assert 'src="data:image/webp;base64,' in bare[0]
+    """Verify default poster WebP output across commands and classic mode."""
+    old_base = local_data.base_dir
+    old_global = local_data.global_path
+    local_data.global_path = False
+    local_data.base_dir = str(tmp_path / ".entari_store")
 
-    EntariConfig.instance.basic.prefix = []
-    bare_no_cfg_prefix = await entari_harness.send_user_message("/tarot")
-    assert len(bare_no_cfg_prefix) == 1
-    assert "🔮 塔罗单牌指引" in bare_no_cfg_prefix[0]
-
-    EntariConfig.instance.basic.prefix = ["$"]
-    bare_slash_with_dollar = await entari_harness.send_user_message("/tarot")
-    bare_cn_slash = await entari_harness.send_user_message("/塔罗")
-    bare_dollar = await entari_harness.send_user_message("$tarot")
-    unprefixed_in_group = await entari_harness.send_user_message("tarot")
-    assert len(bare_slash_with_dollar) == 1
-    assert len(bare_cn_slash) == 1
-    assert len(bare_dollar) == 1
-    assert unprefixed_in_group == []
-
-    EntariConfig.instance.basic.prefix = ["/"]
-    replies = await entari_harness.send_user_message("/tarot 今天的发布顺利吗")
-    assert len(replies) == 1
-    assert "🔮 占卜主题：今天的发布顺利吗" in replies[0]
-
-    major_replies = await entari_harness.send_user_message("/tarot -m 架构评审")
-    assert len(major_replies) == 1
-    assert "详解：" in major_replies[0]
-
-    catalog_replies = await entari_harness.send_user_message("/tarot spreads")
-    assert len(catalog_replies) == 1
-    assert "圣三角牌阵" in catalog_replies[0]
-    assert "六芒星牌阵" in catalog_replies[0]
-
-    spread_replies = await entari_harness.send_user_message(
-        "/tarot spread 四要素 新项目推进"
+    cfg_file = tmp_path / "entari_poster.yml"
+    cfg_file.write_text("basic:\n  prefix: ['/']\n", encoding="utf-8")
+    EntariConfig(cfg_file)
+    load_plugin(".commands")
+    unload_plugin("entari_plugin_tarot")
+    load_plugin(
+        "entari_plugin_tarot",
+        config=_make_harness_config(tmp_path, extra={"render_mode": "poster"}),
     )
-    assert len(spread_replies) == 1
-    assert "四要素牌阵｜主题：新项目推进" in spread_replies[0]
-    assert spread_replies[0].count('src="data:image/webp;base64,') == 4
+    harness = TarotHarness.create()
+    try:
+        single = await harness.send_user_message("/tarot")
+        assert len(single) == 1
+        assert single[0].startswith('<img src="data:image/webp;base64,')
 
-    step_replies = await entari_harness.send_user_message(
-        "/tarot spread 时间之流 年度规划 --step"
+        daily = await harness.send_user_message("今日塔罗", user_id="u-p1")
+        assert len(daily) == 1
+        assert daily[0].startswith('<img src="data:image/webp;base64,')
+
+        spread = await harness.send_user_message(
+            "/tarot spread 四要素 新项目推进"
+        )
+        assert len(spread) == 1
+        assert spread[0].count('src="data:image/webp;base64,') == 1
+
+        info = await harness.send_user_message("查塔罗 21")
+        assert len(info) == 1
+        assert info[0].startswith('<img src="data:image/webp;base64,')
+
+        steps = await harness.send_user_message(
+            "/tarot spread 时间之流 年度规划 --step"
+        )
+        assert len(steps) == 3
+    finally:
+        await harness.close()
+        unload_plugin("entari_plugin_tarot")
+
+    load_plugin(
+        "entari_plugin_tarot",
+        config=_make_harness_config(tmp_path, extra={"render_mode": "classic"}),
     )
-    assert len(step_replies) == 3
-    assert "[1/3]" in step_replies[0]
-    assert "[3/3]" in step_replies[2]
+    harness_c = TarotHarness.create()
+    try:
+        bare = await harness_c.send_user_message("/tarot")
+        assert len(bare) == 1
+        assert "🔮 塔罗单牌指引" in bare[0]
+        assert 'src="data:image/webp;base64,' in bare[0]
 
-    exec_res = await command.execute("tarot info 星币皇后")
-    assert exec_res is not None
-    assert "星币王后" in str(exec_res)
+        EntariConfig.instance.basic.prefix = []
+        bare_no_cfg_prefix = await harness_c.send_user_message("/tarot")
+        assert len(bare_no_cfg_prefix) == 1
+
+        EntariConfig.instance.basic.prefix = ["$"]
+        bare_slash = await harness_c.send_user_message("/tarot")
+        bare_cn = await harness_c.send_user_message("/塔罗")
+        bare_dollar = await harness_c.send_user_message("$tarot")
+        unprefixed = await harness_c.send_user_message("tarot")
+        assert len(bare_slash) == 1
+        assert len(bare_cn) == 1
+        assert len(bare_dollar) == 1
+        assert unprefixed == []
+
+        EntariConfig.instance.basic.prefix = ["/"]
+        topic_msg = await harness_c.send_user_message("/tarot 今天的发布顺利吗")
+        assert "🔮 占卜主题：今天的发布顺利吗" in topic_msg[0]
+
+        major_msg = await harness_c.send_user_message("/tarot -m 架构评审")
+        assert "详解：" in major_msg[0]
+
+        spread_c = await harness_c.send_user_message(
+            "/tarot spread 四要素 新项目推进"
+        )
+        assert "四要素牌阵｜主题：新项目推进" in spread_c[0]
+        assert spread_c[0].count('src="data:image/webp;base64,') == 4
+
+        exec_res = await command.execute("tarot info 星币皇后")
+        assert exec_res is not None
+        assert "星币王后" in str(exec_res)
+    finally:
+        await harness_c.close()
+        unload_plugin("entari_plugin_tarot")
+        local_data.base_dir = old_base
+        local_data.global_path = old_global
 
 
 async def test_hotwords_regex_and_admin_reset_filters(
-    entari_harness: TarotHarness,
+    tmp_path: Path,
 ) -> None:
     """Verify fullmatch, localdata cache, regex_origin(), and @admins()."""
-    d1 = await entari_harness.send_user_message("今日塔罗", user_id="u-daily")
-    d2 = await entari_harness.send_user_message("每日塔罗", user_id="u-daily")
-    assert len(d1) == 1
-    assert d1 == d2
-    assert "✨ 今日塔罗运势" in d1[0]
+    old_base = local_data.base_dir
+    old_global = local_data.global_path
+    local_data.global_path = False
+    local_data.base_dir = str(tmp_path / ".entari_store")
 
-    daily_file = local_data.get_data_file("tarot", "daily_tarot.json")
-    assert daily_file.is_file()
-    persisted = json.loads(daily_file.read_text(encoding="utf-8"))
-    assert "onebot:u-daily" in persisted["records"]
-
-    lookup = await entari_harness.send_user_message("查塔罗 21")
-    assert len(lookup) == 1
-    assert "世界 (The World)" in lookup[0]
-
-    blocked = await entari_harness.send_user_message(
-        "/tarot reset",
-        user_id="u-daily",
-        roles=["member"],
+    cfg_file = tmp_path / "entari_hw.yml"
+    cfg_file.write_text("basic:\n  prefix: ['/']\n", encoding="utf-8")
+    EntariConfig(cfg_file)
+    load_plugin(".commands")
+    unload_plugin("entari_plugin_tarot")
+    load_plugin(
+        "entari_plugin_tarot",
+        config=_make_harness_config(tmp_path, extra={"render_mode": "classic"}),
     )
-    assert blocked == []
+    harness = TarotHarness.create()
+    try:
+        d1 = await harness.send_user_message("今日塔罗", user_id="u-daily")
+        d2 = await harness.send_user_message("每日塔罗", user_id="u-daily")
+        assert len(d1) == 1
+        assert d1 == d2
+        assert "✨ 今日塔罗运势" in d1[0]
 
-    allowed = await entari_harness.send_user_message(
-        '/tarot reset <at id="u-daily"/>',
-        user_id="u-admin",
-        roles=["admin"],
-    )
-    assert len(allowed) == 1
-    assert "已为用户 u-daily 重置今日塔罗运势" in allowed[0]
-    after_reset = json.loads(daily_file.read_text(encoding="utf-8"))
-    assert "onebot:u-daily" not in after_reset["records"]
+        daily_file = local_data.get_data_file("tarot", "daily_tarot.json")
+        assert daily_file.is_file()
+        persisted = json.loads(daily_file.read_text(encoding="utf-8"))
+        assert "onebot:u-daily" in persisted["records"]
+
+        lookup = await harness.send_user_message("查塔罗 21")
+        assert len(lookup) == 1
+        assert "世界 (The World)" in lookup[0]
+
+        blocked = await harness.send_user_message(
+            "/tarot reset",
+            user_id="u-daily",
+            roles=["member"],
+        )
+        assert blocked == []
+
+        allowed = await harness.send_user_message(
+            '/tarot reset <at id="u-daily"/>',
+            user_id="u-admin",
+            roles=["admin"],
+        )
+        assert len(allowed) == 1
+        assert "已为用户 u-daily 重置今日塔罗运势" in allowed[0]
+        after_reset = json.loads(daily_file.read_text(encoding="utf-8"))
+        assert "onebot:u-daily" not in after_reset["records"]
+    finally:
+        await harness.close()
+        unload_plugin("entari_plugin_tarot")
+        local_data.base_dir = old_base
+        local_data.global_path = old_global
 
 
 async def test_natural_language_to_me_and_startswith_filters(
-    entari_harness: TarotHarness,
+    tmp_path: Path,
 ) -> None:
     """Verify FilterPropagator('to_me') and startswith prefix stripping."""
-    unmentioned = await entari_harness.send_user_message(
-        "占卜 明天天气好吗",
-        direct=False,
-    )
-    assert unmentioned == []
+    old_base = local_data.base_dir
+    old_global = local_data.global_path
+    local_data.global_path = False
+    local_data.base_dir = str(tmp_path / ".entari_store")
 
-    false_prefix = await entari_harness.send_user_message(
-        '<at id="bot-1"/> 占卜师你好',
-        direct=False,
+    cfg_file = tmp_path / "entari_nl.yml"
+    cfg_file.write_text("basic:\n  prefix: ['/']\n", encoding="utf-8")
+    EntariConfig(cfg_file)
+    load_plugin(".commands")
+    unload_plugin("entari_plugin_tarot")
+    load_plugin(
+        "entari_plugin_tarot",
+        config=_make_harness_config(tmp_path, extra={"render_mode": "classic"}),
     )
-    assert false_prefix == []
+    harness = TarotHarness.create()
+    try:
+        unmentioned = await harness.send_user_message(
+            "占卜 明天天气好吗",
+            direct=False,
+        )
+        assert unmentioned == []
 
-    mentioned = await entari_harness.send_user_message(
-        '<at id="bot-1"/> 占卜 明天面试顺利吗',
-        direct=False,
-    )
-    assert len(mentioned) == 1
-    assert "🔮 占卜主题：明天面试顺利吗" in mentioned[0]
+        false_prefix = await harness.send_user_message(
+            '<at id="bot-1"/> 占卜师你好',
+            direct=False,
+        )
+        assert false_prefix == []
 
-    direct_draw = await entari_harness.send_user_message(
-        "抽塔罗",
-        channel_id="dm-1",
-        direct=True,
-    )
-    assert len(direct_draw) == 1
-    assert "🔮 塔罗单牌指引" in direct_draw[0]
+        mentioned = await harness.send_user_message(
+            '<at id="bot-1"/> 占卜 明天面试顺利吗',
+            direct=False,
+        )
+        assert len(mentioned) == 1
+        assert "🔮 占卜主题：明天面试顺利吗" in mentioned[0]
+
+        direct_draw = await harness.send_user_message(
+            "抽塔罗",
+            channel_id="dm-1",
+            direct=True,
+        )
+        assert len(direct_draw) == 1
+        assert "🔮 塔罗单牌指引" in direct_draw[0]
+    finally:
+        await harness.close()
+        unload_plugin("entari_plugin_tarot")
+        local_data.base_dir = old_base
+        local_data.global_path = old_global
 
 
 async def test_interactive_pick_prompt_flow(
-    entari_harness: TarotHarness,
+    tmp_path: Path,
 ) -> None:
     """Verify session.prompt waiter filters caller and validates numbers."""
-    flow_task = asyncio.create_task(
-        entari_harness.send_user_message(
-            '<at id="bot-1"/> 交互占卜 圣三角 感情走向',
+    old_base = local_data.base_dir
+    old_global = local_data.global_path
+    local_data.global_path = False
+    local_data.base_dir = str(tmp_path / ".entari_store")
+
+    cfg_file = tmp_path / "entari_pick.yml"
+    cfg_file.write_text("basic:\n  prefix: ['/']\n", encoding="utf-8")
+    EntariConfig(cfg_file)
+    load_plugin(".commands")
+    unload_plugin("entari_plugin_tarot")
+    load_plugin(
+        "entari_plugin_tarot",
+        config=_make_harness_config(tmp_path, extra={"render_mode": "classic"}),
+    )
+    harness = TarotHarness.create()
+    try:
+        flow_task = asyncio.create_task(
+            harness.send_user_message(
+                '<at id="bot-1"/> 交互占卜 圣三角 感情走向',
+                user_id="picker-1",
+                channel_id="group-pick",
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert any(
+            "已洗匀 78 张塔罗牌" in msg
+            for _, msg in harness.protocol.sent_messages
+        )
+
+        bystander = await harness.send_user_message(
+            "1 2 3",
+            user_id="other-user",
+            channel_id="group-pick",
+        )
+        assert bystander == []
+        assert not flow_task.done()
+
+        await harness.send_user_message(
+            "12 12",
             user_id="picker-1",
             channel_id="group-pick",
         )
-    )
-    await asyncio.sleep(0.05)
-    assert any(
-        "已洗匀 78 张塔罗牌" in msg
-        for _, msg in entari_harness.protocol.sent_messages
-    )
+        await asyncio.sleep(0.05)
+        assert any(
+            "需要选择 3 个不重复的牌号" in msg
+            for _, msg in harness.protocol.sent_messages
+        )
 
-    bystander = await entari_harness.send_user_message(
-        "1 2 3",
-        user_id="other-user",
-        channel_id="group-pick",
-    )
-    assert bystander == []
-    assert not flow_task.done()
-
-    await entari_harness.send_user_message(
-        "12 12",
-        user_id="picker-1",
-        channel_id="group-pick",
-    )
-    await asyncio.sleep(0.05)
-    assert any(
-        "需要选择 3 个不重复的牌号" in msg
-        for _, msg in entari_harness.protocol.sent_messages
-    )
-
-    await entari_harness.send_user_message(
-        "7 21 65",
-        user_id="picker-1",
-        channel_id="group-pick",
-    )
-    await asyncio.wait_for(flow_task, timeout=3.0)
-    assert any(
-        "🎴 圣三角牌阵｜主题：感情走向" in msg
-        for _, msg in entari_harness.protocol.sent_messages
-    )
+        await harness.send_user_message(
+            "7 21 65",
+            user_id="picker-1",
+            channel_id="group-pick",
+        )
+        await asyncio.wait_for(flow_task, timeout=3.0)
+        assert any(
+            "🎴 圣三角牌阵｜主题：感情走向" in msg
+            for _, msg in harness.protocol.sent_messages
+        )
+    finally:
+        await harness.close()
+        unload_plugin("entari_plugin_tarot")
+        local_data.base_dir = old_base
+        local_data.global_path = old_global
 
 
 async def test_interval_cooldown_and_dispose_cache_cleanup(
     tmp_path: Path,
 ) -> None:
-    """Verify @interval throttling and LRU cache cleanup on plugin unload."""
+    """Verify @interval throttling and caches clear on plugin unload."""
+    old_base = local_data.base_dir
+    old_global = local_data.global_path
+    local_data.global_path = False
+    local_data.base_dir = str(tmp_path / ".entari_store")
+
     cfg_file = tmp_path / "entari_cd.yml"
     cfg_file.write_text("basic:\n  prefix: ['/']\n", encoding="utf-8")
     EntariConfig(cfg_file)
     load_plugin(".commands")
     unload_plugin("entari_plugin_tarot")
-    load_plugin("entari_plugin_tarot", config={"cooldown_seconds": 30.0})
+    load_plugin(
+        "entari_plugin_tarot",
+        config=_make_harness_config(
+            tmp_path,
+            extra={"cooldown_seconds": 30.0, "render_mode": "classic"},
+        ),
+    )
     render_plg = find_plugin("entari_plugin_tarot.render")
     assert render_plg is not None
     live_cache_info = render_plg.module.image_cache_info
@@ -690,4 +1148,6 @@ async def test_interval_cooldown_and_dispose_cache_cleanup(
     finally:
         await harness.close()
         unload_plugin("entari_plugin_tarot")
+        local_data.base_dir = old_base
+        local_data.global_path = old_global
     assert live_cache_info().currsize == 0

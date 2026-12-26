@@ -1,5 +1,5 @@
 # cspell:words Arcana entari satori subsampling webp
-"""In-memory 180-degree rotation, WebP cache, and MessageChain rendering."""
+"""Card image encoding, Takumi poster rendering, and MessageChain builders."""
 
 import asyncio
 import functools
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
 from arclet.entari import Element, Image, MessageChain
+from arclet.entari.logger import log
 from PIL import Image as PILImage
 
 from entari_plugin_tarot.deck import (
@@ -18,8 +19,21 @@ from entari_plugin_tarot.deck import (
     TarotDeck,
     resolve_card_image_path,
 )
+from entari_plugin_tarot.poster import (
+    BackdropLayout,
+    PosterTheme,
+    SpreadTextLayout,
+    build_card_info_poster_html,
+    build_poster_assets,
+    build_single_poster_html,
+    build_spread_poster_html,
+    render_poster_webp,
+    single_canvas_width,
+    spread_canvas_width,
+)
 
 ImageFormat: TypeAlias = Literal["webp", "original"]
+RenderMode: TypeAlias = Literal["poster", "classic"]
 
 _PNG_MAGIC: Final[bytes] = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC: Final[bytes] = b"\xff\xd8\xff"
@@ -104,22 +118,7 @@ def encode_card_bytes(
     image_format: ImageFormat = "webp",
     webp_quality: int = 90,
 ) -> tuple[bytes, str]:
-    """Encode a card image synchronously with 180-degree rotation and caching.
-
-    Disk files remain strictly untouched; reversed orientation is transposed in
-    memory via ``PIL.Image.Transpose.ROTATE_180`` and cached per configuration.
-
-    Args:
-        deck: Loaded ``TarotDeck`` providing the asset root path.
-        card: Target ``TarotCard`` metadata.
-        is_reversed: ``True`` to rotate 180 degrees, ``False`` for upright.
-        image_format: ``"webp"`` for real-time WebP encoding or ``"original"``
-            to preserve native PNG/JPEG format.
-        webp_quality: WebP quality clamped to ``1..100`` (default ``90``).
-
-    Returns:
-        Tuple of ``(encoded_bytes, mime_type)``.
-    """
+    """Encode a card image synchronously with 180-deg rotation and caching."""
     path = resolve_card_image_path(deck, card)
     return _encode_card_bytes_cached(
         path,
@@ -161,21 +160,7 @@ async def load_card_image(
     image_format: ImageFormat = "webp",
     webp_quality: int = 90,
 ) -> Image:
-    """Load, optionally rotate, and encode a card ``Image`` off the event loop.
-
-    Explicitly passes ``mime`` (such as ``"image/webp"``) to ``Image.of`` so
-    Satori skips full-buffer magic sniffing and sets deterministic data URIs.
-
-    Args:
-        deck: Loaded ``TarotDeck`` providing the asset root path.
-        card: Target ``TarotCard`` metadata.
-        is_reversed: ``True`` for 180-degree rotated reversed artwork.
-        image_format: ``"webp"`` or ``"original"``.
-        webp_quality: WebP quality in ``1..100``.
-
-    Returns:
-        Satori ``Image`` element ready to embed in a ``MessageChain``.
-    """
+    """Load, optionally rotate, and encode a card ``Image`` off the loop."""
     return await asyncio.to_thread(
         _build_satori_image_sync,
         deck,
@@ -187,14 +172,7 @@ async def load_card_image(
 
 
 def format_card_title(card: TarotCard) -> str:
-    """Format a card's Chinese title with optional English Major Arcana name.
-
-    Args:
-        card: ``TarotCard`` entity to format.
-
-    Returns:
-        Display title such as ``"愚者 (The Fool)"`` or ``"圣杯ACE"``.
-    """
+    """Format a card's Chinese title with optional English Major Arcana name."""
     if card.english_name:
         return f"{card.name} ({card.english_name})"
     return card.name
@@ -205,16 +183,7 @@ def format_drawn_meaning(
     *,
     show_major_detail: bool,
 ) -> str:
-    """Format concise keywords and optional extended Major Arcana reading.
-
-    Args:
-        drawn: Resolved ``DrawnCard`` containing orientation and card data.
-        show_major_detail: Append ``tarots.json`` detailed reading when ``True``
-            and the card belongs to the Major Arcana.
-
-    Returns:
-        Multi-line or single-line reading text without trailing newline.
-    """
+    """Format concise keywords and optional extended Major Arcana reading."""
     keywords = (
         drawn.card.reversed_meaning
         if drawn.is_reversed
@@ -232,6 +201,45 @@ def format_drawn_meaning(
     return "\n".join(lines)
 
 
+async def _try_render_single_poster(
+    deck: TarotDeck,
+    drawn: DrawnCard,
+    *,
+    eyebrow: str | None,
+    show_major_detail: bool,
+    poster_theme: PosterTheme,
+    poster_quality: int,
+    font_path: str | None,
+    image_name: str,
+) -> MessageChain | None:
+    try:
+        assets = await build_poster_assets(deck, (drawn,), tier="single")
+        markup = build_single_poster_html(
+            drawn,
+            image_src=assets[0][0],
+            eyebrow=eyebrow,
+            show_major_detail=show_major_detail,
+        )
+        width = single_canvas_width(drawn, show_major_detail=show_major_detail)
+        webp = await render_poster_webp(
+            markup,
+            assets,
+            width=width,
+            quality=poster_quality,
+            theme=poster_theme,
+            backdrop_layout="single",
+            font_path=font_path,
+        )
+        return MessageChain(
+            [Image.of(raw=webp, mime="image/webp", name=image_name)]
+        )
+    except Exception as err:
+        log.warning(
+            f"[Tarot] Poster render failed, falling back to classic: {err}"
+        )
+        return None
+
+
 async def render_single_draw(
     deck: TarotDeck,
     drawn: DrawnCard,
@@ -241,22 +249,28 @@ async def render_single_draw(
     include_image: bool = True,
     image_format: ImageFormat = "webp",
     webp_quality: int = 90,
+    render_mode: RenderMode = "poster",
+    poster_theme: PosterTheme = "auto",
+    poster_quality: int = 88,
+    font_path: str | None = None,
 ) -> MessageChain:
-    """Build a ``MessageChain`` for a single-card tarot reading.
-
-    Args:
-        deck: Loaded ``TarotDeck``.
-        drawn: Drawn card and orientation.
-        question: Optional divination topic stripped of trigger prefixes.
-        show_major_detail: Whether to include extended Major Arcana readings.
-        include_image: Whether to embed the card artwork ``Image`` element.
-        image_format: Target output format (``"webp"`` or ``"original"``).
-        webp_quality: WebP encoding quality in ``1..100``.
-
-    Returns:
-        Formatted ``MessageChain`` combining header, artwork, and reading.
-    """
+    """Build a ``MessageChain`` for a single-card tarot reading."""
     topic = question.strip() if question else ""
+    if include_image and render_mode == "poster":
+        eyebrow = topic or None
+        name = f"{drawn.card.name}_{drawn.orientation_label}_poster.webp"
+        if poster := await _try_render_single_poster(
+            deck,
+            drawn,
+            eyebrow=eyebrow,
+            show_major_detail=show_major_detail,
+            poster_theme=poster_theme,
+            poster_quality=poster_quality,
+            font_path=font_path,
+            image_name=name,
+        ):
+            return poster
+
     header = f"🔮 占卜主题：{topic}\n" if topic else "🔮 塔罗单牌指引\n"
     title = f"【{format_card_title(drawn.card)} · {drawn.orientation_label}】"
     parts: list[str | Element] = [f"{header}{title}\n"]
@@ -284,21 +298,26 @@ async def render_daily_draw(
     include_image: bool = True,
     image_format: ImageFormat = "webp",
     webp_quality: int = 90,
+    render_mode: RenderMode = "poster",
+    poster_theme: PosterTheme = "auto",
+    poster_quality: int = 88,
+    font_path: str | None = None,
 ) -> MessageChain:
-    """Build a ``MessageChain`` for a user's daily fortune card.
+    """Build a ``MessageChain`` for a user's daily fortune card."""
+    if include_image and render_mode == "poster":
+        name = f"daily_{day_label}_{drawn.card.card_id}.webp"
+        if poster := await _try_render_single_poster(
+            deck,
+            drawn,
+            eyebrow=f"今日塔罗 · {day_label}",
+            show_major_detail=show_major_detail,
+            poster_theme=poster_theme,
+            poster_quality=poster_quality,
+            font_path=font_path,
+            image_name=name,
+        ):
+            return poster
 
-    Args:
-        deck: Loaded ``TarotDeck``.
-        drawn: Daily ``DrawnCard`` drawn or loaded from ``daily_tarot.json``.
-        day_label: ISO date label displayed in the header.
-        show_major_detail: Whether to include extended Major Arcana readings.
-        include_image: Whether to embed the card artwork ``Image`` element.
-        image_format: Target output format (``"webp"`` or ``"original"``).
-        webp_quality: WebP encoding quality in ``1..100``.
-
-    Returns:
-        Formatted ``MessageChain`` for the daily tarot fortune.
-    """
     title = f"【{format_card_title(drawn.card)} · {drawn.orientation_label}】"
     parts: list[str | Element] = [f"✨ 今日塔罗运势（{day_label}）\n{title}\n"]
     if include_image:
@@ -350,6 +369,17 @@ def _format_spread_slot_header(item: DrawnCard, fallback_index: int) -> str:
     )
 
 
+def _spread_backdrop_layout(
+    spread: SpreadSpec,
+    card_count: int,
+) -> BackdropLayout:
+    if spread.key == "choice" and card_count == 5:
+        return "choice_v"
+    if card_count == 7:
+        return "hexagram"
+    return "row"
+
+
 async def render_spread_combined(
     deck: TarotDeck,
     spread: SpreadSpec,
@@ -360,23 +390,50 @@ async def render_spread_combined(
     include_image: bool = True,
     image_format: ImageFormat = "webp",
     webp_quality: int = 90,
+    render_mode: RenderMode = "poster",
+    poster_theme: PosterTheme = "auto",
+    spread_text_layout: SpreadTextLayout = "reading_list",
+    poster_quality: int = 88,
+    font_path: str | None = None,
 ) -> MessageChain:
-    """Build a single consolidated ``MessageChain`` for a multi-card spread.
-
-    Args:
-        deck: Loaded ``TarotDeck``.
-        spread: ``SpreadSpec`` describing the spread layout.
-        draws: Sequence of ``DrawnCard`` results aligned with ``spread``.
-        question: Optional user question or topic.
-        show_major_detail: Append extended Major Arcana reading per slot.
-        include_image: Whether to embed each slot's card ``Image``.
-        image_format: Target output format (``"webp"`` or ``"original"``).
-        webp_quality: WebP encoding quality in ``1..100``.
-
-    Returns:
-        Consolidated ``MessageChain`` containing all spread positions.
-    """
+    """Build a single consolidated ``MessageChain`` for a multi-card spread."""
     topic = question.strip() if question else ""
+    if include_image and render_mode == "poster":
+        try:
+            assets = await build_poster_assets(deck, draws, tier="spread")
+            markup = build_spread_poster_html(
+                spread,
+                draws,
+                [src for src, _ in assets],
+                question=topic or None,
+                show_major_detail=show_major_detail,
+                text_layout=spread_text_layout,
+            )
+            width = spread_canvas_width(len(draws), spread.key)
+            layout = _spread_backdrop_layout(spread, len(draws))
+            webp = await render_poster_webp(
+                markup,
+                assets,
+                width=width,
+                quality=poster_quality,
+                theme=poster_theme,
+                backdrop_layout=layout,
+                font_path=font_path,
+            )
+            return MessageChain(
+                [
+                    Image.of(
+                        raw=webp,
+                        mime="image/webp",
+                        name=f"{spread.key}_spread.webp",
+                    )
+                ]
+            )
+        except Exception as err:
+            log.warning(
+                f"[Tarot] Spread poster failed, falling back to classic: {err}"
+            )
+
     header = f"🎴 {spread.name}"
     if topic:
         header = f"{header}｜主题：{topic}"
@@ -413,23 +470,49 @@ async def render_spread_steps(
     include_image: bool = True,
     image_format: ImageFormat = "webp",
     webp_quality: int = 90,
+    render_mode: RenderMode = "poster",
+    poster_theme: PosterTheme = "auto",
+    poster_quality: int = 88,
+    font_path: str | None = None,
 ) -> list[MessageChain]:
-    """Build per-card ``MessageChain`` steps for sequential spread reveal.
-
-    Args:
-        deck: Loaded ``TarotDeck``.
-        spread: ``SpreadSpec`` describing the spread layout.
-        draws: Sequence of ``DrawnCard`` results aligned with ``spread``.
-        question: Optional user question or topic.
-        show_major_detail: Whether to append extended Major Arcana readings.
-        include_image: Whether to embed each slot's card ``Image``.
-        image_format: Target output format (``"webp"`` or ``"original"``).
-        webp_quality: WebP encoding quality in ``1..100``.
-
-    Returns:
-        Ordered list of ``MessageChain`` objects, one per drawn position.
-    """
+    """Build per-card ``MessageChain`` steps for sequential spread reveal."""
     topic = question.strip() if question else ""
+    total = len(draws)
+    if include_image and render_mode == "poster":
+        messages: list[MessageChain] = []
+        for idx, item in enumerate(draws, start=1):
+            pos = item.position
+            slot_label = pos.title if pos else f"第 {idx} 张"
+            eyebrow = f"{spread.name} [{idx}/{total}] · {slot_label}"
+            if topic:
+                eyebrow = f"{eyebrow}｜{topic}"
+            poster = await _try_render_single_poster(
+                deck,
+                item,
+                eyebrow=eyebrow,
+                show_major_detail=show_major_detail,
+                poster_theme=poster_theme,
+                poster_quality=poster_quality,
+                font_path=font_path,
+                image_name=f"{spread.key}_step_{idx}.webp",
+            )
+            if poster is not None:
+                messages.append(poster)
+                continue
+            messages.append(
+                await render_single_draw(
+                    deck,
+                    item,
+                    question=eyebrow,
+                    show_major_detail=show_major_detail,
+                    include_image=True,
+                    image_format=image_format,
+                    webp_quality=webp_quality,
+                    render_mode="classic",
+                )
+            )
+        return messages
+
     prefix = f"🎴 {spread.name}"
     if topic:
         prefix = f"{prefix}（{topic}）"
@@ -443,8 +526,7 @@ async def render_spread_steps(
         if include_image
         else []
     )
-    messages: list[MessageChain] = []
-    total = len(draws)
+    messages = []
     for idx, item in enumerate(draws, start=1):
         step_parts: list[str | Element] = [
             f"{prefix} [{idx}/{total}]\n"
@@ -467,20 +549,44 @@ async def render_card_info(
     include_image: bool = True,
     image_format: ImageFormat = "webp",
     webp_quality: int = 90,
+    render_mode: RenderMode = "poster",
+    poster_theme: PosterTheme = "auto",
+    poster_quality: int = 88,
+    font_path: str | None = None,
 ) -> MessageChain:
-    """Build a ``MessageChain`` displaying encyclopedia details for one card.
+    """Build a ``MessageChain`` displaying encyclopedia details for one card."""
+    if include_image and render_mode == "poster":
+        try:
+            upright = DrawnCard(card=card, is_reversed=False)
+            assets = await build_poster_assets(deck, (upright,), tier="single")
+            markup = build_card_info_poster_html(
+                card,
+                image_src=assets[0][0],
+                show_major_detail=show_major_detail,
+            )
+            webp = await render_poster_webp(
+                markup,
+                assets,
+                width=484,
+                quality=poster_quality,
+                theme=poster_theme,
+                backdrop_layout="single",
+                font_path=font_path,
+            )
+            return MessageChain(
+                [
+                    Image.of(
+                        raw=webp,
+                        mime="image/webp",
+                        name=f"info_{card.card_id}.webp",
+                    )
+                ]
+            )
+        except Exception as err:
+            log.warning(
+                f"[Tarot] Info poster failed, falling back to classic: {err}"
+            )
 
-    Args:
-        deck: Loaded ``TarotDeck``.
-        card: Matched ``TarotCard`` entity.
-        show_major_detail: Whether to include extended Major Arcana readings.
-        include_image: Whether to embed upright card artwork.
-        image_format: Target output format (``"webp"`` or ``"original"``).
-        webp_quality: WebP encoding quality in ``1..100``.
-
-    Returns:
-        Formatted ``MessageChain`` with upright artwork and both orientations.
-    """
     arcana_label = "大阿卡纳" if card.is_major else "小阿卡纳"
     parts: list[str | Element] = [
         f"📖 塔罗图鉴 #{card.card_id}｜{arcana_label}\n"
@@ -509,14 +615,7 @@ async def render_card_info(
 
 
 def render_spread_catalog(spreads: Sequence[SpreadSpec]) -> str:
-    """Format all built-in tarot spreads into a human-readable catalog string.
-
-    Args:
-        spreads: Sequence of available ``SpreadSpec`` definitions.
-
-    Returns:
-        Multi-line summary of spread names, card counts, aliases, and slots.
-    """
+    """Format all built-in tarot spreads into a human-readable catalog text."""
     lines = ["🎴 可用塔罗牌阵一览："]
     for spec in spreads:
         slots = " → ".join(pos.title for pos in spec.positions)

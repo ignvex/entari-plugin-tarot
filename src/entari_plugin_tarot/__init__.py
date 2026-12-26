@@ -1,8 +1,10 @@
-# cspell:words alconna Arcana entari letoderea localdata satori Tarots webp
-"""Entari tarot divination plugin powered by filter syntactic sugar."""
+# cspell:words alconna Arcana entari letoderea localdata satori takumi Tarots
+# cspell:words webp
+"""Entari tarot divination plugin powered by filter sugar and Takumi."""
 
 import asyncio
 import re
+from dataclasses import dataclass
 from typing import Literal
 
 from arclet.alconna import (
@@ -32,12 +34,18 @@ from arclet.entari import (
 from arclet.entari.command import CommandResult, Match, Query
 from arclet.entari.command.provider import MessageJudges
 from arclet.entari.config import model_field
+from arclet.entari.event.lifespan import Startup
 from arclet.entari.filter import F, admins, interval, semaphore, startswith
 from arclet.entari.filter.message import fullmatch, regex_origin, regexmatch
 from arclet.entari.filter.parse import FilterPropagator, parse_filter
+from arclet.entari.logger import log
 from arclet.entari.plugin import PluginRole
 from arclet.letoderea import Propagator
 
+from entari_plugin_tarot.cache import (
+    clear_thumbnail_cache,
+    warmup_deck_thumbnails,
+)
 from entari_plugin_tarot.daily import (
     DEFAULT_TIMEZONE,
     get_or_draw_daily,
@@ -56,8 +64,15 @@ from entari_plugin_tarot.deck import (
     load_deck,
     parse_pick_numbers,
 )
+from entari_plugin_tarot.poster import (
+    PosterTheme,
+    SpreadTextLayout,
+    dispose_poster_engine,
+    warmup_poster_engine,
+)
 from entari_plugin_tarot.render import (
     ImageFormat,
+    RenderMode,
     clear_image_cache,
     render_card_info,
     render_daily_draw,
@@ -87,13 +102,43 @@ class TarotConfig(BasicConfModel):
         default=True,
         description="是否在占卜与图鉴消息中附带塔罗牌卡面图片",
     )
+    render_mode: RenderMode = model_field(
+        default="poster",
+        description="输出模式：poster 合成紧凑签卡，classic 传统图片加文本",
+    )
+    poster_theme: PosterTheme = model_field(
+        default="auto",
+        description=(
+            "毛玻璃色调：auto 按白色/黑色牌款自适应浅调与深调（默认），"
+            "mist 强制浅调柔雾，slate 强制暗调流光"
+        ),
+    )
+    spread_text_layout: SpreadTextLayout = model_field(
+        default="reading_list",
+        description=(
+            "多牌牌阵解读排版：reading_list 裸牌加底部紧凑解读（默认），"
+            "card_column 3/4牌随牌宽分列"
+        ),
+    )
+    poster_quality: int = model_field(
+        default=88,
+        description="签卡 WebP 压缩质量（1~100），配合 2x 高清渲染保证文字锐利",
+    )
+    warmup_on_startup: bool = model_field(
+        default=True,
+        description="启动后后台预压缩 78 张正逆位低分辨率卡面并预热 Takumi",
+    )
+    font_path: str | None = model_field(
+        default=None,
+        description="自定义中文字体路径，留空优先复用 htmlrender 或内置字体",
+    )
     image_format: ImageFormat = model_field(
         default="webp",
-        description="输出格式：webp 内存实时转码，original 保持原格式",
+        description="classic 模式输出格式：webp 转码或 original 原格式",
     )
     webp_quality: int = model_field(
         default=90,
-        description="WebP 实时编码质量（1~100），image_format=webp 时生效",
+        description="classic 模式 WebP 质量（1~100）",
     )
     timezone: str = model_field(
         default=DEFAULT_TIMEZONE,
@@ -119,15 +164,17 @@ class TarotConfig(BasicConfModel):
     )
 
 
+@dataclass(slots=True)
+class _WarmupState:
+    task: asyncio.Task[None] | None = None
+    stop_event: asyncio.Event | None = None
+
+
 _PLUGIN_README = """
 # 韦特塔罗占卜 (entari-plugin-tarot)
 
-支持 78 张韦特塔罗单牌、每日运势、5 套经典牌阵（含交互选牌）与图鉴检索。
-
-- 单牌占卜：`/tarot [问题] [-m] [-d]` 或 `@bot 占卜 <问题>`
-- 每日运势：`/tarot daily` 或 `今日塔罗`
-- 牌阵占卜：`/tarot spread [牌阵名] [问题] [--pick] [--step]`
-- 图鉴查询：`/tarot info <编号或牌名>` 或 `查塔罗 <牌名>`
+支持 78 张韦特塔罗单牌、每日运势、5 套经典牌阵（含交互选牌）与图鉴检索，
+默认通过 Takumi / ``entari-plugin-htmlrender`` 渲染牌面与解读合成海报。
 """
 
 metadata(
@@ -136,13 +183,29 @@ metadata(
     author=[{"name": "ignvex", "email": "ignvex@hotmail.com"}],
     version="0.1.0",
     license="MIT",
-    description="支持单牌、每日运势、多牌牌阵、交互选牌与图鉴检索的塔罗牌插件",
+    description="单牌、每日运势、多牌牌阵、交互选牌与 Takumi 海报塔罗插件",
     readme=_PLUGIN_README.strip(),
     config=TarotConfig,
 )
 
 _conf = plugin_config(TarotConfig)
-collect_disposes(clear_image_cache)
+_warmup_state = _WarmupState()
+
+
+def _cleanup_runtime() -> None:
+    if _warmup_state.stop_event is not None:
+        _warmup_state.stop_event.set()
+    task = _warmup_state.task
+    _warmup_state.task = None
+    if task is not None and not task.done():
+        task.cancel()
+    _warmup_state.stop_event = None
+    clear_image_cache()
+    clear_thumbnail_cache()
+    dispose_poster_engine()
+
+
+collect_disposes(_cleanup_runtime)
 _has_sender = F(lambda sess: sess.event.user is not None)
 
 
@@ -174,6 +237,36 @@ async def _get_deck() -> TarotDeck:
     return await asyncio.to_thread(load_deck, _conf.assets_dir)
 
 
+async def _run_background_warmup(stop_event: asyncio.Event) -> None:
+    try:
+        deck = await _get_deck()
+        stats = await warmup_deck_thumbnails(deck, stop_event=stop_event)
+        if stop_event.is_set():
+            return
+        await warmup_poster_engine(font_path=_conf.font_path)
+        log.info(
+            f"[Tarot] Warmup done in {stats.elapsed_seconds:.2f}s "
+            f"(gen={stats.generated}, disk={stats.disk_hits}, "
+            f"mem={stats.memory_hits})"
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:
+        log.warning(f"[Tarot] Background warmup skipped due to error: {err}")
+
+
+@listen(Startup)
+async def on_tarot_startup() -> None:
+    """Kick off background thumbnail pre-compression and Takumi warmup."""
+    if not _conf.warmup_on_startup:
+        return
+    if _warmup_state.task is not None and not _warmup_state.task.done():
+        return
+    stop_event = asyncio.Event()
+    _warmup_state.stop_event = stop_event
+    _warmup_state.task = asyncio.create_task(_run_background_warmup(stop_event))
+
+
 async def _build_daily_fortune(
     platform: str,
     user_id: str,
@@ -196,6 +289,10 @@ async def _build_daily_fortune(
         include_image=_conf.send_image,
         image_format=_conf.image_format,
         webp_quality=_conf.webp_quality,
+        render_mode=_conf.render_mode,
+        poster_theme=_conf.poster_theme,
+        poster_quality=_conf.poster_quality,
+        font_path=_conf.font_path,
     )
 
 
@@ -300,6 +397,10 @@ async def _run_spread_flow(
             include_image=_conf.send_image,
             image_format=_conf.image_format,
             webp_quality=_conf.webp_quality,
+            render_mode=_conf.render_mode,
+            poster_theme=_conf.poster_theme,
+            poster_quality=_conf.poster_quality,
+            font_path=_conf.font_path,
         )
         for msg in steps[:-1]:
             await session.send(msg)
@@ -313,6 +414,11 @@ async def _run_spread_flow(
         include_image=_conf.send_image,
         image_format=_conf.image_format,
         webp_quality=_conf.webp_quality,
+        render_mode=_conf.render_mode,
+        poster_theme=_conf.poster_theme,
+        spread_text_layout=_conf.spread_text_layout,
+        poster_quality=_conf.poster_quality,
+        font_path=_conf.font_path,
     )
 
 
@@ -432,6 +538,10 @@ async def handle_tarot_single(
         include_image=_conf.send_image,
         image_format=_conf.image_format,
         webp_quality=_conf.webp_quality,
+        render_mode=_conf.render_mode,
+        poster_theme=_conf.poster_theme,
+        poster_quality=_conf.poster_quality,
+        font_path=_conf.font_path,
     )
 
 
@@ -496,6 +606,10 @@ async def handle_tarot_info(card_query: Match[str]) -> str | MessageChain:
         include_image=_conf.send_image,
         image_format=_conf.image_format,
         webp_quality=_conf.webp_quality,
+        render_mode=_conf.render_mode,
+        poster_theme=_conf.poster_theme,
+        poster_quality=_conf.poster_quality,
+        font_path=_conf.font_path,
     )
 
 
@@ -578,6 +692,10 @@ async def on_card_lookup_regex(
         include_image=_conf.send_image,
         image_format=_conf.image_format,
         webp_quality=_conf.webp_quality,
+        render_mode=_conf.render_mode,
+        poster_theme=_conf.poster_theme,
+        poster_quality=_conf.poster_quality,
+        font_path=_conf.font_path,
     )
     await session.send(msg)
 
@@ -627,6 +745,10 @@ async def on_natural_divination(
         include_image=_conf.send_image,
         image_format=_conf.image_format,
         webp_quality=_conf.webp_quality,
+        render_mode=_conf.render_mode,
+        poster_theme=_conf.poster_theme,
+        poster_quality=_conf.poster_quality,
+        font_path=_conf.font_path,
     )
     await session.send(reply)
 
