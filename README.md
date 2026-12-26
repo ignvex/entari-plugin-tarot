@@ -1,13 +1,14 @@
 # entari-plugin-tarot
 
-基于 **Arclet Entari**（Satori 协议，Python `>=3.12`）的完整 78 张韦特塔罗牌占卜插件（内置 B 站「幻星集」2233 塔罗原图）：磁盘完整保留 78 张正位无损原图，启动后在后台预压缩 78×2×2 张低分辨率 WebP 缩略图至内存与 `localdata` 缓存，默认复用 `entari-plugin-htmlrender`（**Takumi** Rust 渲染引擎，无需浏览器）合成深星夜蓝黑画册风图文海报，同时保留传统图文模式（`classic`）。
+基于 **Arclet Entari**（Satori 协议，Python `>=3.12`）的完整 78 张韦特塔罗牌占卜插件（内置 B 站「幻星集」2233 塔罗原图）：磁盘完整保留 78 张正位无损原图，启动后在后台预压缩 78×2×2 张低分辨率 WebP 缩略图至内存与 `localdata` 缓存，默认复用 `entari-plugin-htmlrender`（**Takumi** Rust 渲染引擎，无需浏览器）合成珍珠白 / 午夜金双调、磨砂玻璃质感的图文海报（默认输出 4:4:4 全色度 JPEG，可选无损 PNG），同时保留传统图文模式（`classic`）。
 
 ## 功能特性
 
 - **Takumi 无浏览器图文海报（复用公共渲染服务）**：优先复用 `Launart` 中的 `entari-plugin-htmlrender`（`provider: takumi`）共享渲染服务；若宿主未启用 `htmlrender`，自动回退至进程内共享 `takumi_py.Renderer`，在纯 CPU 环境下单张出图仅需约 `25~70 ms`。
-- **原图无损保留 + 启动低分辨率预压缩预热**：78 张正位原图字节流保持 100% 不动。启动后后台线程池并行生成两档预旋转 WebP 缩略图（单牌 `288×576`、多牌 `228×456`，共 312 张），首次冷预热约 `3s`，重启命中磁盘缓存约 `25ms`；配合 Takumi `2x` Retina 高清倍率输出锐利文字与卡面。
-- **Apple Music 空间全幅扩图模糊 + 自适应浅/深调无圆角贴边毛玻璃**：按卡面在 2D 牌阵中的真实方位将卡面作为整体扩图铺满全画布并高斯模糊（左右明暗与上下层次自然渐变），上下文字采用无圆角贴边通栏 `backdrop-filter` 毛玻璃；默认 `poster_theme: auto` 下白色系牌款（大阿卡纳/圣杯/星币）自动采用浅调柔雾 `mist`，黑色系牌款（权杖/宝剑）自动采用深调流光 `slate`。
-- **内置正统思源宋黑双字体（`Noto Serif SC Bold` + `Noto Sans SC Regular`，OFL）**：标题、牌名与牌位采用 **思源宋体 Bold**，解读正文采用 **思源黑体 Regular**，在无系统中文字体的 Linux 服务器上也能开箱渲染极具质感的中文排版；若 `htmlrender` 已注册自定义字体或配置了 `font_path` 则优先使用。
+- **原图无损保留 + 启动低分辨率预压缩预热**：78 张正位原图字节流保持 100% 不动。启动后后台线程池并行生成两档预旋转 WebP 缩略图（单牌 `336×672`、多牌 `228×456`，共 312 张，仅作渲染输入），首次冷预热约 `3s`，重启命中磁盘缓存约 `25ms`；配合 Takumi `2x` Retina 高清倍率输出锐利文字与卡面。
+- **Apple Music 流光扩图背景 + 磨砂玻璃**：按卡面在 2D 牌阵中的真实方位将卡面整体扩图铺满全画布，叠加镜像流体层后高饱和高斯模糊；再从卡面提取主/辅两种主色调，在对角铺开光晕并为卡牌投射同色辉光。文字面板采用 `backdrop-filter` 毛玻璃 + 渐变薄膜 + 顶部高光描边。默认 `poster_theme: auto` 下白色系牌款（大阿卡纳/圣杯/星币）自动采用珍珠白 `mist`，黑色系牌款（权杖/宝剑）自动采用午夜金 `slate`。
+- **卡面为主的三段式排版**：单牌卡面放大到 `168×336`（逻辑像素），文字面板依次为一行淡色小标题（问题、「今日塔罗 · 日期」或牌阵进度）、牌名 + 正逆位小徽标、英文名（小阿卡纳自动生成 `Ace of Swords` 一类标题）、星芒细线、关键词与详解；详解由「；」罗列整理为通顺长句。牌阵保持「顶部标题栏 / 中部牌面 / 底部解读」三段式，底部每行为「牌位 牌名(正) 关键词｜详解」。每日运势在小标题末尾附上按卡面主色匹配的中国传统色「幸运色」。
+- **内置宋、楷、罗马大写三套字体（均为 OFL）**：牌名与关键词用 **思源宋体 Bold**（`Noto Serif SC`），解读正文用 **霞鹜文楷 Regular** 的子集（按 OFL 保留字体名条款更名为 `Tarot WenKai`，覆盖 GB2312 与全部牌意用字，约 1.6 MB），英文牌名用古罗马碑刻风的 **Cinzel SemiBold**；`Noto Sans SC` 作为生僻字兜底。在无系统中文字体的 Linux 服务器上也能开箱渲染；配置 `font_path` 后自定义字体将接管全部文字。
 - **双模式多牌排版**：
   - `card_column`（默认）：解读关键词紧跟每张牌的宽度分列对齐（大阿卡纳详解收口在底部）。
   - `reading_list`：牌面下方统一以通栏横排列表从左至右展示全部牌意解读。
@@ -39,16 +40,17 @@ plugins:
 
   entari_plugin_tarot:
     render_mode: poster              # poster（紧凑毛玻璃签卡）或 classic（传统图文）
-    poster_theme: auto               # auto（按黑白牌款自适应浅/深调，默认）、mist 或 slate
+    poster_theme: auto               # auto（按黑白牌款自适应，默认）、mist（珍珠白）或 slate（午夜金）
     spread_text_layout: reading_list # reading_list（裸牌+底部紧凑解读，默认）或 card_column
-    poster_quality: 88               # 签卡 WebP 压缩质量（1~100）
+    poster_format: jpeg              # jpeg（4:4:4 全色度，默认）或 png（无损，体积约 3 倍）
+    poster_quality: 92               # JPEG 质量（1~100），仅 jpeg 生效
     warmup_on_startup: true          # 启动后后台预压缩低分辨率卡面并预热 Takumi
     font_path: null                  # 可选：自定义中文字体路径
     show_major_detail: true
     major_only_default: false
     send_image: true
-    image_format: webp               # classic 模式：webp 或 original
-    webp_quality: 90                 # classic 模式 WebP 质量
+    image_format: original           # classic 模式：original（无损原图，默认）或 webp
+    webp_quality: 90                 # classic 模式选 webp 时的质量
     timezone: "Asia/Shanghai"
     spread_reveal_mode: combined     # combined 或 step
     cooldown_seconds: 3.0
