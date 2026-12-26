@@ -45,6 +45,11 @@ from satori.model import (
     User,
 )
 
+from entari_plugin_tarot.backdrop import (
+    LuckyColor,
+    extract_palette,
+    pick_lucky_color,
+)
 from entari_plugin_tarot.cache import (
     clear_thumbnail_cache,
     get_card_thumbnail,
@@ -71,10 +76,16 @@ from entari_plugin_tarot.deck import (
     resolve_card_image_path,
 )
 from entari_plugin_tarot.poster import (
+    _resolve_font_specs,
+    build_card_info_poster_html,
+    build_single_poster_html,
     build_spread_poster_html,
+    card_english_title,
     dispose_poster_engine,
-    render_poster_webp,
+    poster_mime,
+    render_poster_image,
     resolve_effective_theme,
+    single_canvas_width,
     spread_canvas_width,
 )
 from entari_plugin_tarot.render import (
@@ -453,15 +464,15 @@ async def test_poster_html_escaping_and_spread_layouts(
             )
             assert "<script>" not in markup
             assert "&lt;script&gt;" in markup
-            webp = await render_poster_webp(
+            webp = await render_poster_image(
                 markup,
                 assets,
                 width=width,
                 quality=88,
                 theme=theme,  # type: ignore[arg-type]
             )
-            assert webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"
-            assert len(webp) < 250_000
+            assert webp[:3] == b"\xff\xd8\xff"
+            assert len(webp) < 400_000
             with PILImage.open(BytesIO(webp)) as rendered_im:
                 assert rendered_im.width == width * 2
 
@@ -532,7 +543,7 @@ async def test_adaptive_card_theme_and_spatial_glass_gradients(
         )
         for d in tri_draws
     ]
-    tri_webp = await render_poster_webp(
+    tri_webp = await render_poster_image(
         build_spread_poster_html(
             tri, tri_draws, [s for s, _ in tri_assets], question="事业"
         ),
@@ -586,7 +597,7 @@ async def test_adaptive_card_theme_and_spatial_glass_gradients(
         )
         for d in hexa_draws
     ]
-    hexa_webp = await render_poster_webp(
+    hexa_webp = await render_poster_image(
         build_spread_poster_html(
             hexa, hexa_draws, [s for s, _ in hexa_assets], question="半年运势"
         ),
@@ -607,6 +618,109 @@ async def test_adaptive_card_theme_and_spatial_glass_gradients(
             bot_patch.width * bot_patch.height
         )
         assert top_mean > bot_mean + 20.0
+
+
+def test_poster_markup_and_output_formats() -> None:
+    """Verify the restored text layout, Minor titles, and output formats."""
+    deck = load_deck()
+    assert card_english_title(deck.by_id[19]) == "The Sun"
+    assert card_english_title(deck.by_id[50]) == "Ace of Swords"
+    assert card_english_title(deck.by_id[48]) == "Queen of Pentacles"
+    assert card_english_title(deck.by_id[73]) == "Ten of Wands"
+    assert poster_mime("jpeg") == ("image/jpeg", "jpg")
+    assert poster_mime("png") == ("image/png", "png")
+
+    sun = DrawnCard(card=deck.by_id[19], is_reversed=False)
+    markup = build_single_poster_html(
+        sun,
+        image_src="tarot://thumb/x.webp",
+        topic="<b>面试</b>",
+    )
+    assert '<div class="eyebrow"><span>&lt;b&gt;面试&lt;/b&gt;</span>' in markup
+    assert "活力充沛、生机、远景明朗、积极" in markup
+    assert 'class="badge serif badge-up"' in markup
+    assert "chip" not in markup and "pill" not in markup
+    assert "；" not in markup and "无忧无虑。" in markup
+    assert "width:168px;height:336px;" in markup
+    assert single_canvas_width(sun, show_major_detail=True) > (
+        single_canvas_width(sun, show_major_detail=False)
+    )
+
+    death_rev = DrawnCard(card=deck.by_id[13], is_reversed=True)
+    death_html = build_single_poster_html(
+        death_rev,
+        image_src="tarot://thumb/y.webp",
+        eyebrow="圣三角牌阵 · 结果",
+        eyebrow_meta="3/3",
+        topic="感情",
+        lucky=LuckyColor(name="天青", hex_value="#87b5d1"),
+    )
+    assert "圣三角牌阵 · 结果 · 3/3｜感情" in death_html
+    assert 'class="badge serif badge-rev"' in death_html
+    assert "死心的事" in death_html
+    assert "background-color:#87b5d1;" in death_html and "天青" in death_html
+
+    minor = DrawnCard(card=deck.by_id[50], is_reversed=False)
+    minor_html = build_single_poster_html(minor, image_src="tarot://t.webp")
+    assert 'class="eyebrow"' not in minor_html
+    assert "Ace of Swords" in minor_html and "风之宝剑 · 主掌" in minor_html
+
+    info_html = build_card_info_poster_html(
+        deck.by_id[0], image_src="tarot://i.webp"
+    )
+    assert "▲ 正位" in info_html and "▼ 逆位" in info_html
+
+    choice = find_spread("二选一")
+    draws = tuple(
+        DrawnCard(card=deck.by_id[cid], is_reversed=cid % 2 == 0, position=p)
+        for cid, p in zip((1, 22, 17, 50, 36), choice.positions, strict=True)
+    )
+    spread_html = build_spread_poster_html(
+        choice,
+        draws,
+        [f"tarot://s{i}.webp" for i in range(5)],
+        show_major_detail=True,
+    )
+    assert spread_html.count('class="reading-line"') == 5
+    assert '<span class="slot-tag serif">求问者现状</span>' in spread_html
+    assert '<span class="rev-accent">(逆)</span>' in spread_html
+
+
+async def test_palette_and_lucky_color(tmp_path: Path) -> None:
+    """Verify palette extraction and lucky colour naming."""
+    deck = load_deck()
+    sun_thumb = await get_card_thumbnail(
+        deck,
+        deck.by_id[19],
+        tier="single",
+        is_reversed=False,
+        cache_dir=tmp_path,
+    )
+    palette = extract_palette((sun_thumb,), count=2)
+    assert 1 <= len(palette) <= 2
+    assert all(0 <= ch <= 255 for rgb in palette for ch in rgb)
+    lucky = pick_lucky_color(sun_thumb)
+    assert lucky == pick_lucky_color(sun_thumb)
+    assert lucky.hex_value.startswith("#") and len(lucky.hex_value) == 7
+
+    flat = BytesIO()
+    PILImage.new("RGB", (64, 128), (128, 128, 128)).save(flat, format="PNG")
+    assert extract_palette((flat.getvalue(),)) == [(212, 162, 76)]
+
+
+def test_bundled_poster_font_specs() -> None:
+    """Verify the Song, Kai, and Cinzel bundles and the font_path override."""
+    specs = _resolve_font_specs(None)
+    families = {family: weight for _, family, weight, _ in specs}
+    assert families == {
+        "Noto Sans SC": 400,
+        "Noto Serif SC": 700,
+        "Tarot WenKai": 400,
+        "Cinzel": 600,
+    }
+    custom = specs[2][0]
+    override = _resolve_font_specs(str(custom))
+    assert override == [(custom, "Noto Sans SC", 400, "sans-serif")]
 
 
 async def test_webp_magic_bytes_180_rotation_and_lru_cache() -> None:
@@ -833,13 +947,13 @@ async def test_entari_schema_generation_and_hot_reload(
     assert reloaded is not None
     replies = await entari_harness.send_user_message("/tarot")
     assert len(replies) == 1
-    assert 'src="data:image/webp;base64,' in replies[0]
+    assert 'src="data:image/jpeg;base64,' in replies[0]
 
 
 async def test_poster_mode_commands_and_classic_mode(
     tmp_path: Path,
 ) -> None:
-    """Verify default poster WebP output across commands and classic mode."""
+    """Verify default poster JPEG output across commands and classic mode."""
     old_base = local_data.base_dir
     old_global = local_data.global_path
     local_data.global_path = False
@@ -858,21 +972,21 @@ async def test_poster_mode_commands_and_classic_mode(
     try:
         single = await harness.send_user_message("/tarot")
         assert len(single) == 1
-        assert single[0].startswith('<img src="data:image/webp;base64,')
+        assert single[0].startswith('<img src="data:image/jpeg;base64,')
 
         daily = await harness.send_user_message("今日塔罗", user_id="u-p1")
         assert len(daily) == 1
-        assert daily[0].startswith('<img src="data:image/webp;base64,')
+        assert daily[0].startswith('<img src="data:image/jpeg;base64,')
 
         spread = await harness.send_user_message(
             "/tarot spread 四要素 新项目推进"
         )
         assert len(spread) == 1
-        assert spread[0].count('src="data:image/webp;base64,') == 1
+        assert spread[0].count('src="data:image/jpeg;base64,') == 1
 
         info = await harness.send_user_message("查塔罗 21")
         assert len(info) == 1
-        assert info[0].startswith('<img src="data:image/webp;base64,')
+        assert info[0].startswith('<img src="data:image/jpeg;base64,')
 
         steps = await harness.send_user_message(
             "/tarot spread 时间之流 年度规划 --step"
@@ -891,7 +1005,7 @@ async def test_poster_mode_commands_and_classic_mode(
         bare = await harness_c.send_user_message("/tarot")
         assert len(bare) == 1
         assert "🔮 塔罗单牌指引" in bare[0]
-        assert 'src="data:image/webp;base64,' in bare[0]
+        assert 'src="data:image/' in bare[0] and "image/webp" not in bare[0]
 
         EntariConfig.instance.basic.prefix = []
         bare_no_cfg_prefix = await harness_c.send_user_message("/tarot")
@@ -918,7 +1032,8 @@ async def test_poster_mode_commands_and_classic_mode(
             "/tarot spread 四要素 新项目推进"
         )
         assert "四要素牌阵｜主题：新项目推进" in spread_c[0]
-        assert spread_c[0].count('src="data:image/webp;base64,') == 4
+        assert spread_c[0].count('src="data:image/') == 4
+        assert "image/webp" not in spread_c[0]
 
         exec_res = await command.execute("tarot info 星币皇后")
         assert exec_res is not None
